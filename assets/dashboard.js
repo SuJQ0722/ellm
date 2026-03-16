@@ -5,6 +5,7 @@ const CSV_FILE = `${DATA_ROOT}/虚拟电厂_24h15min_数据.csv`;
 const REFRESH_MS = 60 * 1000;
 const SIM_STATUS_FILE = `${DATA_ROOT}/output/realtime_sim_status.json`;
 const SIM_WATCH_MS = 5000;
+const LIVE_EDGE_MS = 2 * 60 * 1000;
 
 const METRICS = [
   { key: '负荷消耗_kW', label: '负荷（kW）' },
@@ -540,6 +541,20 @@ async function main() {
     endEl.value = formatDatetime(finalE);
   }
 
+  function keepLiveWindow(previousRange, nextRange) {
+    const prevEnd = parseDatetime(endEl.value);
+    const prevStart = parseDatetime(startEl.value);
+    if (!Number.isFinite(prevEnd) || !Number.isFinite(previousRange.maxMs)) return false;
+    const nearLiveEdge = Math.abs(prevEnd - previousRange.maxMs) <= LIVE_EDGE_MS;
+    if (!nearLiveEdge) return false;
+    const span = Number.isFinite(prevStart) ? Math.max(0, prevEnd - prevStart) : 24 * 60 * 60 * 1000;
+    const nextEnd = nextRange.maxMs;
+    const nextStart = Math.max(nextRange.minMs, nextEnd - span);
+    startEl.value = formatDatetime(nextStart);
+    endEl.value = formatDatetime(nextEnd);
+    return true;
+  }
+
   // 初始默认：最近 24 个时间点
   const recentRange = recentWindowRange(rows, 24);
   startEl.value = recentRange.minLabel;
@@ -810,10 +825,15 @@ async function main() {
     if (refreshing) return;
     refreshing = true;
     try {
+      const previousRange = { ...range };
       const nextRows = normalize(await loadCsv());
       rows = nextRows;
-      range = guessTimeRange(rows);
-      clampInputsToRange(); // 保留用户选择，但确保在新范围内
+      const nextRange = guessTimeRange(rows);
+      const keptLive = keepLiveWindow(previousRange, nextRange);
+      range = nextRange;
+      if (!keptLive) {
+        clampInputsToRange(); // 保留用户选择，但确保在新范围内
+      }
       setLastUpdated(new Date());
       render();
     } catch (e) {
@@ -845,8 +865,13 @@ async function main() {
       if (status.revision !== simRevision) {
         simRevision = status.revision;
         await refreshData();
-        await refreshForecast();
-        await refreshDecision();
+        const backendSync = status.backend_sync || {};
+        if (backendSync.predict && backendSync.predict.ok) {
+          await refreshForecast();
+        }
+        if (backendSync.decision && backendSync.decision.ok) {
+          await refreshDecision();
+        }
       }
     } finally {
       simWatching = false;

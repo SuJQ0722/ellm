@@ -293,6 +293,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tick-seconds", type=float, default=1.0, help="每个仿真 tick 对应的真实秒数，默认 1 秒表示前进 1 分钟")
     parser.add_argument("--backend-base-url", default="http://127.0.0.1:8000", help="本地 Agent 后端地址")
     parser.add_argument("--backend-timeout", type=float, default=30.0, help="回调后端刷新预测/决策的超时时间")
+    parser.add_argument("--auto-backend-sync", action="store_true", help="自动调用后端刷新预测/决策；默认关闭，交给用户按钮或 Agent 执行")
     parser.add_argument("--backend-sync-every", type=int, default=15, help="每隔多少个仿真分钟同步一次后端预测/决策，默认 15")
     parser.add_argument("--no-backend-sync", action="store_true", help="只更新历史 CSV，不主动触发预测/决策刷新")
     parser.add_argument("--ticks", type=int, default=0, help="运行指定 tick 数后退出；0 表示持续运行")
@@ -320,21 +321,29 @@ def main() -> int:
     status = load_status(status_path)
     sim_step = int(status.get("sim_step", 0) or 0)
     latest_dt = parse_status_datetime(status.get("latest_datetime"))
-    current_end_dt = latest_dt or floor_to_minute(datetime.now())
+    current_end_dt = floor_to_minute(datetime.now())
     tick_count = 0
 
     while True:
-        sim_step += 1
         tick_count += 1
-        if latest_dt is None and tick_count == 1:
-            current_end_dt = floor_to_minute(datetime.now())
+        current_end_dt = floor_to_minute(datetime.now())
+        if latest_dt is None:
+            sim_step = max(sim_step, 1)
         else:
-            current_end_dt = current_end_dt + timedelta(minutes=1)
+            delta_minutes = int((current_end_dt - latest_dt).total_seconds() // 60)
+            if delta_minutes > 0:
+                sim_step += delta_minutes
+            else:
+                current_end_dt = latest_dt
         rows = generate_rows(seed_profiles, sim_step, current_end_dt)
         write_csv_atomic(target_path, rows, fieldnames)
 
         backend_result = None
-        should_sync_backend = (not args.no_backend_sync) and (args.backend_sync_every <= 1 or sim_step % args.backend_sync_every == 0)
+        should_sync_backend = (
+            args.auto_backend_sync
+            and (not args.no_backend_sync)
+            and (args.backend_sync_every <= 1 or sim_step % args.backend_sync_every == 0)
+        )
         if should_sync_backend:
             backend_result = sync_backend(args.backend_base_url, args.backend_timeout)
 
@@ -342,6 +351,7 @@ def main() -> int:
             status_path,
             build_status_payload(sim_step, float(args.tick_seconds), target_path, backend_result, current_end_dt),
         )
+        latest_dt = current_end_dt
         print_tick(sim_step, backend_result)
 
         if args.ticks and tick_count >= args.ticks:

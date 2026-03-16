@@ -22,8 +22,14 @@
 4. 系统 `py`
 5. 系统 `python`
 
-2. 双击运行 `StartFrontendBackend.exe`  
-会自动打开浏览器，并同时启动前端静态服务和本地 Agent（后端）。
+2. 双击运行 `StartFrontendBackend_AutoSim.exe`  
+会自动打开浏览器，并同时启动前端静态服务、本地 Agent（后端）以及历史仿真。
+
+它会：
+- 启动内置前后端启动流程
+- 同时启动 `scripts/realtime_data_simulator.py`
+- 默认只更新历史数据，不自动触发预测/决策
+- 当启动器退出时，自动结束仿真进程
 
 3. 停止服务：
 
@@ -50,7 +56,8 @@
   - 新历史数据会带真实 `Datetime` 列，窗口终点与当前系统时间对齐
   - 每次 tick 都会原子覆盖写回 `data/虚拟电厂_24h15min_数据.csv`
   - 同时刷新 `data/output/realtime_sim_status.json`
-  - 默认每隔 **15 个仿真分钟** 调用一次本地 Agent 的 `/predict12h` 和 `/decision12h`，让预测与决策文件同步刷新
+  - 默认**不自动触发**预测和决策；这两步由用户手动点击，或由页面内 Agent 自主执行
+  - 若通过 `StartFrontendBackend_AutoSim.exe` 启动，会在前后端启动时自动拉起该仿真脚本
 
 ### 启动示例
 
@@ -63,6 +70,7 @@ cd D:\DeskFiles\LLM_project\frontend
 
 - `--tick-seconds 1`：1 秒推进一个 1 分钟步长
 - `--ticks 12`：只运行 12 个 tick 后退出，便于测试
+- `--auto-backend-sync`：允许脚本自动调用后端刷新预测和决策
 - `--backend-sync-every 15`：每 15 个仿真分钟刷新一次预测与决策
 - `--no-backend-sync`：只更新历史 CSV，不自动刷新预测和决策
 - `--backend-base-url http://127.0.0.1:8000`：指定本地 Agent 地址
@@ -70,8 +78,9 @@ cd D:\DeskFiles\LLM_project\frontend
 ### 与前后端联动方式
 
 - 前端除了原有的周期刷新，还会额外轮询 `data/output/realtime_sim_status.json`
-- 一旦检测到仿真脚本写入了新 revision，页面会立即刷新历史数据、预测图和决策图
-- 后端若处于运行状态，脚本会按 `backend-sync-every` 的节奏自动重新生成预测和决策结果，保证前后端都能跟上新的 1 分钟历史数据
+- 一旦检测到仿真脚本写入了新 revision，页面会立即刷新历史数据
+- 若本次仿真 tick 同时触发了后端预测/决策刷新，页面才会同步刷新预测图和决策图
+- 这样历史数据始终跟系统时间同步，而预测/决策保留给用户按钮或 Agent 自动执行
 
 ## Agent（DeepSeek 本地助手）功能说明
 
@@ -151,4 +160,5 @@ Agent 服务内置了一个“本地规则决策器”，用于基于历史数�
 
 - **当前推荐环境路径**：`predict/env/python.exe`
 - **实时仿真脚本**：`scripts/realtime_data_simulator.py`
+- **自动仿真启动器 exe**：`StartFrontendBackend_AutoSim.exe`
 - **查看日志**：Agent 启动日志在 `llm/agent.log`。
