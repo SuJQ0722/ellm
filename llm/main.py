@@ -1,61 +1,57 @@
 import os
 import re
+import sys
 import argparse
 import csv
 import math
 import tempfile
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field
+from pathlib import Path as _Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_PROJECT_ROOT = str(_Path(__file__).resolve().parents[1])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(_Path(_PROJECT_ROOT) / ".env")
+except ImportError:
+    pass
 
 import httpx
 from flask import Flask, jsonify, request
 
-from function_predict import write_agent_csv, write_data_csv
-from function_decision import write_market_decision_12h
+from utils.csv_writer import write_agent_csv, write_data_csv
+from decision.function_decision import write_market_decision_12h, write_multi_mg_decision_12h
 
 
 @dataclass
 class LLMConfig:
-    api_key_path: str = field(default="key.txt")
-    api_key: str = field(default_factory=lambda: os.getenv("DEEPSEEK_API_KEY", ""))
-    base_url: str = field(default="https://api.deepseek.com/v1")
-    model: str = field(default="deepseek-chat")
+    base_url: str = field(default_factory=lambda: os.getenv("LLM_BASE_URL", ""))
+    model: str = field(default_factory=lambda: os.getenv("LLM_MODEL_NAME", ""))
+    api_key: str = field(default_factory=lambda: os.getenv("LLM_API_KEY", ""))
     timeout_s: float = field(default=30.0)
 
 
-class DeepSeekAgent:
+class ChatAgent:
     def __init__(self, config: Optional[LLMConfig] = None) -> None:
         self.config = config or LLMConfig()
         if not self.config.api_key:
-            self.config.api_key = self._load_key_from_file(self.config.api_key_path)
-        if not self.config.api_key:
-            raise ValueError("Missing DEEPSEEK_API_KEY or key file")
-
-    def _load_key_from_file(self, path: str) -> str:
-        if not path:
-            return ""
-        try:
-            path_candidates = [path]
-            if not os.path.isabs(path):
-                here = os.path.dirname(os.path.abspath(__file__))
-                path_candidates.append(os.path.join(here, path))
-
-            for candidate in path_candidates:
-                try:
-                    with open(candidate, "r", encoding="utf-8") as f:
-                        return f.read().strip()
-                except OSError:
-                    continue
-        except OSError:
-            return ""
-        return ""
+            raise ValueError(
+                "Missing LLM_API_KEY. Set it in .env or environment variable."
+            )
+        if not self.config.base_url:
+            raise ValueError(
+                "Missing LLM_BASE_URL. Set it in .env or environment variable."
+            )
 
     def chat(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
-        max_tokens: int = 512,
+        max_tokens: int = 4096,
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -68,7 +64,7 @@ class DeepSeekAgent:
             payload.update(extra)
 
         headers = {"Authorization": f"Bearer {self.config.api_key}"}
-        url = f"{self.config.base_url}/chat/completions"
+        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
 
         with httpx.Client(timeout=self.config.timeout_s) as client:
             resp = client.post(url, headers=headers, json=payload)
@@ -76,7 +72,7 @@ class DeepSeekAgent:
             return resp.json()
 
 
-def create_app(agent: DeepSeekAgent) -> Flask:
+def create_app(agent: ChatAgent) -> Flask:
     app = Flask(__name__)
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
     tool_manifest = [
@@ -142,7 +138,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         payload = request.get_json(silent=True) or {}
         messages = payload.get("messages") or []
         temperature = float(payload.get("temperature", 0.7))
-        max_tokens = int(payload.get("max_tokens", 512))
+        max_tokens = int(payload.get("max_tokens", 4096))
 
         if not isinstance(messages, list) or not messages:
             return jsonify({"error": "messages is required"}), 400
@@ -178,6 +174,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         kpis = dashboard.get("kpis") or {}
         forecast = dashboard.get("forecast") or {}
         decision = dashboard.get("decision") or {}
+        generation = kpis.get("generation") or kpis.get("pv")
 
         def _fmt_stat(name: str, payload: Optional[Dict[str, Any]]) -> str:
             if not isinstance(payload, dict):
@@ -191,7 +188,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             f"筛选范围: {filters.get('start', '-')} -> {filters.get('end', '-')}",
             f"当前指标: {filters.get('metricLabel', filters.get('metric', '-'))}",
             _fmt_stat("负荷", kpis.get("load")),
-            _fmt_stat("光伏", kpis.get("pv")),
+            _fmt_stat("本地发电", generation),
             _fmt_stat("电价", kpis.get("price")),
             f"预测状态: {'已就绪' if forecast.get('ready') else '缺失'}; {forecast.get('hint', '-')}",
             f"决策状态: {'已就绪' if decision.get('ready') else '缺失'}; {decision.get('hint', '-')}",
@@ -201,11 +198,39 @@ def create_app(agent: DeepSeekAgent) -> Flask:
     def _match_any(text: str, words: List[str]) -> bool:
         return any(word in text for word in words)
 
+    def _normalize_data_path(path: str) -> str:
+        normalized = str(path or "").replace("\\", "/").strip()
+        if not normalized:
+            return ""
+        normalized = normalized.lstrip("./")
+        if normalized.startswith("data/"):
+            candidate = normalized
+        elif normalized.startswith("output/"):
+            candidate = f"data/{normalized}"
+        elif "/" in normalized:
+            candidate = f"data/{normalized}"
+        elif normalized.lower().endswith((".csv", ".json")):
+            candidate = f"data/{normalized}"
+        else:
+            candidate = f"data/output/{normalized}"
+        return candidate
+
+    def _extract_decision_objective(text: str) -> str:
+        lowered = str(text or "").lower()
+        if "低碳" in text or "carbon" in lowered:
+            return "low_carbon"
+        if "满足负荷" in text or "可靠" in text or "load priority" in lowered or "reliability" in lowered:
+            return "load_priority"
+        return "economic"
+
     def _extract_data_path(text: str) -> Optional[str]:
         match = re.search(r"(data/[^\s`'\"，。；]+)", text)
-        if not match:
-            return None
-        return match.group(1).strip()
+        if match:
+            return _normalize_data_path(match.group(1).strip())
+        generic = re.search(r"([A-Za-z0-9_\-\u4e00-\u9fa5]+(?:/[A-Za-z0-9_\-\u4e00-\u9fa5\.]+)*\.[A-Za-z0-9]+)", text)
+        if generic:
+            return _normalize_data_path(generic.group(1).strip())
+        return None
 
     def _plan_actions(user_message: str, dashboard: Optional[Dict[str, Any]], forced_target: str) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
         message = (user_message or "").strip()
@@ -250,6 +275,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         wants_forecast = _match_any(lowered, ["预测", "forecast", "重跑预测", "运行预测"])
         wants_decision = _match_any(lowered, ["决策", "strategy", "调度", "储能策略"])
         wants_summary = _match_any(lowered, ["总结", "概览", "分析", "建议", "怎么看", "状态"]) and not wants_forecast and not wants_decision
+        decision_objective = _extract_decision_objective(message)
 
         if wants_decision and not forecast_ready:
             actions.append(
@@ -279,7 +305,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
                     "tool": "runDecision",
                     "title": "生成 12h 决策",
                     "detail": "基于历史数据和预测结果生成决策文件。",
-                    "args": {},
+                    "args": {"objective": decision_objective},
                     "requiresConfirmation": False,
                 }
             )
@@ -329,17 +355,67 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         return ("", [], suggestions)
 
     def _agent_write_to_target(messages: List[Dict[str, str]], target_path: str, prompt: str, temperature: float, max_tokens: int) -> Dict[str, Any]:
-        system_guard = {
-            "role": "system",
-            "content": (
-                "你现在是本地数据助手，只能写入指定目标文件，且目标必须是 data/ 下的 _agent.csv 文件。"
-                "你必须严格输出一个文件块，并使用如下格式：\n"
-                f"```file:{target_path}\n"
-                "CSV内容\n"
-                "```\n"
-                "除文件块之外，可以附加极简说明。"
-            ),
-        }
+        normalized_target = (target_path or "").replace("\\", "/").strip()
+        lower_target = normalized_target.lower()
+
+        raw_rel_path = None
+        expected_csv_header = None
+        numeric_precision_rule = ""
+        expected_datetimes: List[str] = []
+
+        # 对“预测结果修正写入”给出严格的 CSV 格式约束，确保与原始预测文件一致。
+        if "load_forecast_12h_agent.csv" in lower_target:
+            raw_rel_path = "output/Load_forecast_12h.csv"
+            expected_csv_header = "Datetime,Load_Forecast"
+            numeric_precision_rule = "Load_Forecast 数值：最多 4 位小数；不要使用科学计数法；不要加引号。"
+        elif "pv_forecast_12h_agent.csv" in lower_target:
+            raw_rel_path = "output/PV_forecast_12h.csv"
+            expected_csv_header = "Datetime,PV_Forecast"
+            numeric_precision_rule = "PV_Forecast 数值：最多 4 位小数；不要使用科学计数法；不要加引号。"
+
+        if raw_rel_path:
+            raw_abs = os.path.abspath(os.path.join(data_dir, raw_rel_path))
+            try:
+                if os.path.exists(raw_abs):
+                    with open(raw_abs, "r", encoding="utf-8-sig") as f:
+                        raw_lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                    if raw_lines:
+                        expected_csv_header = raw_lines[0].strip() or expected_csv_header
+                        for ln in raw_lines[1:]:
+                            dt = ln.split(",", 1)[0].strip()
+                            if dt:
+                                expected_datetimes.append(dt)
+            except OSError:
+                # 读不到原文件也不阻断写入：仍以 header/规则约束为主。
+                pass
+
+        system_guard_content = (
+            "你现在是本地数据助手，只能写入指定目标文件，且目标必须是 data/ 下的 _agent.csv 文件。\n"
+            "你正在“修正预测结果”（或等价的预测 CSV）。请务必保证输出 CSV 的格式与原始数据格式完全一致。\n"
+            "强约束：你必须严格输出一个文件块；文件块之外不要输出任何文字、标点或解释。\n"
+        )
+
+        if raw_rel_path and expected_csv_header:
+            system_guard_content += (
+                f"目标文件 `{normalized_target}` 应与原始文件 `{raw_rel_path}` 完全同格式：\n"
+                f"- 表头必须为：{expected_csv_header}\n"
+                "- 分隔符必须使用英文逗号`,`。\n"
+                "- 行数、Datetime 列顺序与取值必须逐行保持一致（不得增删行）。\n"
+            )
+        if expected_datetimes:
+            # 一般预测为 12h/15min -> 48 行，这里直接给出 Datetime 列用于强一致性。
+            system_guard_content += "Datetime 列允许值（必须逐行保持一致）：\n"
+            system_guard_content += "\n".join(expected_datetimes) + "\n"
+        if numeric_precision_rule:
+            system_guard_content += numeric_precision_rule + "\n"
+
+        system_guard_content += (
+            "请用如下文件块格式输出（文件块内只包含 CSV 文本本体，从表头开始到最后一行；不要包含任何说明性文字）：\n"
+            f"```file:{target_path}\n"
+            "```"
+        )
+
+        system_guard = {"role": "system", "content": system_guard_content}
 
         safe_messages = [msg for msg in messages if isinstance(msg, dict) and msg.get("role") and msg.get("content")]
         if prompt and (not safe_messages or safe_messages[-1].get("content") != prompt):
@@ -385,7 +461,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         payload = request.get_json(silent=True) or {}
         messages = payload.get("messages") or []
         temperature = float(payload.get("temperature", 0.7))
-        max_tokens = int(payload.get("max_tokens", 512))
+        max_tokens = int(payload.get("max_tokens", 4096))
 
         if not isinstance(messages, list) or not messages:
             return jsonify({"error": "messages is required"}), 400
@@ -437,7 +513,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
         prompt = str(payload.get("prompt", "") or "").strip()
         target_path = str(payload.get("target_path", "") or "").strip()
         temperature = float(payload.get("temperature", 0.4))
-        max_tokens = int(payload.get("max_tokens", 768))
+        max_tokens = int(payload.get("max_tokens", 6144))
 
         if not target_path:
             return jsonify({"ok": False, "error": "target_path is required"}), 400
@@ -484,7 +560,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             if user_message:
                 context_messages.append({"role": "user", "content": user_message})
 
-            raw = agent.chat(messages=context_messages, temperature=0.6, max_tokens=512)
+            raw = agent.chat(messages=context_messages, temperature=0.6, max_tokens=4096)
             reply = raw["choices"][0]["message"]["content"]
 
         approval_required = any(bool(action.get("requiresConfirmation")) for action in actions)
@@ -506,15 +582,16 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             return ("", 204)
 
         payload = request.get_json(silent=True) or {}
-        history_file = payload.get("history_file", "虚拟电厂_24h15min_数据.csv")
+        history_file = payload.get("history_file", "vpp_24h15min_data.csv")
         load_forecast = payload.get("load_forecast", "output/Load_forecast_12h.csv")
         pv_forecast = payload.get("pv_forecast", "output/PV_forecast_12h.csv")
         output_file = payload.get("output_file", "output/Market_decision_12h.csv")
 
-        capacity_kwh = float(payload.get("capacity_kwh", 200.0))
+        capacity_kwh = float(payload.get("capacity_kwh", 1600.0))
         soc_initial_kwh = payload.get("soc_initial_kwh")
         soc_final_kwh = payload.get("soc_final_kwh")
-        p_max_kw = float(payload.get("p_max_kw", 100.0))
+        p_max_kw = float(payload.get("p_max_kw", 400.0))
+        objective = str(payload.get("objective", "economic") or "economic")
 
         horizon_hours = float(payload.get("horizon_hours", 12.0))
         step_minutes = int(payload.get("step_minutes", 15))
@@ -533,6 +610,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             soc_initial_kwh=float(soc_initial_kwh) if soc_initial_kwh is not None else None,
             soc_final_kwh=float(soc_final_kwh) if soc_final_kwh is not None else None,
             p_max_kw=p_max_kw,
+            objective=objective,
         )
 
         if not result.ok:
@@ -547,6 +625,47 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             }
         )
 
+    @app.route("/decision12h/multi-mg", methods=["POST", "OPTIONS"])
+    def decision12h_multi_mg():
+        if request.method == "OPTIONS":
+            return ("", 204)
+
+        payload = request.get_json(silent=True) or {}
+        topology_file = payload.get("topology_file", "33bus_topology_dataset.json")
+        horizon_hours = float(payload.get("horizon_hours", 12.0))
+        step_minutes = int(payload.get("step_minutes", 15))
+        objective = str(payload.get("objective", "economic") or "economic")
+        tie_capacity_kw = float(payload.get("tie_capacity_kw", 500.0))
+        use_forecast = bool(payload.get("use_forecast", True))
+        output_prefix = payload.get("output_prefix", "output/MG_decision_12h")
+
+        raw_cuts = payload.get("cut_edges")
+        cut_edges = None
+        if raw_cuts and isinstance(raw_cuts, list):
+            cut_edges = [(int(e[0]), int(e[1])) for e in raw_cuts if len(e) >= 2]
+
+        result = write_multi_mg_decision_12h(
+            data_dir=data_dir,
+            topology_file=topology_file,
+            horizon_hours=horizon_hours,
+            step_minutes=step_minutes,
+            objective=objective,
+            cut_edges=cut_edges,
+            tie_capacity_kw=tie_capacity_kw,
+            use_forecast=use_forecast,
+            output_prefix=output_prefix,
+        )
+
+        if not result.ok:
+            return jsonify({"ok": False, "error": result.message, "warnings": result.warnings}), 400
+
+        return jsonify({
+            "ok": True,
+            "files": result.filenames,
+            "warnings": result.warnings,
+            "stats": result.stats,
+        })
+
     def _safe_float(value: object) -> Optional[float]:
         try:
             if value is None:
@@ -556,10 +675,10 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             return None
 
     def _extract_hour_value(row: Dict[str, str]) -> Optional[float]:
-        hour = _safe_float(row.get("时间_小时"))
+        hour = _safe_float(row.get("Hour"))
         if hour is not None:
             return hour
-        period = _safe_float(row.get("时间_时段"))
+        period = _safe_float(row.get("Period"))
         if period is not None:
             return period - 1.0
         return None
@@ -626,11 +745,11 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             buckets.append(
                 {
                     "Datetime": str(last.get("Datetime", "")),
-                    "时间_小时": str(last.get("时间_小时", "")),
-                    "时间_时段": str(last.get("时间_时段", "")),
-                    "光伏出力_kW": _avg("光伏出力_kW"),
-                    "负荷消耗_kW": _avg("负荷消耗_kW"),
-                    "实时电价_元/kWh": _avg("实时电价_元/kWh"),
+                    "Hour": str(last.get("Hour", "")),
+                    "Period": str(last.get("Period", "")),
+                    "PV_kW": _avg("PV_kW"),
+                    "Load_kW": _avg("Load_kW"),
+                    "Price_CNY_kWh": _avg("Price_CNY_kWh"),
                 }
             )
         return buckets
@@ -653,17 +772,17 @@ def create_app(agent: DeepSeekAgent) -> Flask:
                 continue
             tod = float(hour) % 24.0
 
-            load = _safe_float(r.get("负荷消耗_kW"))
-            pv = _safe_float(r.get("光伏出力_kW"))
+            load = _safe_float(r.get("Load_kW"))
+            pv = _safe_float(r.get("PV_kW"))
             if load is not None:
                 buckets_load.setdefault(tod, []).append(load)
             if pv is not None:
                 buckets_pv.setdefault(tod, []).append(pv)
 
         if not buckets_load:
-            warnings.append("历史窗口中未解析到 负荷消耗_kW")
+            warnings.append("No Load_kW values parsed in the history window")
         if not buckets_pv:
-            warnings.append("历史窗口中未解析到 光伏出力_kW")
+            warnings.append("No PV_kW values parsed in the history window")
 
         load_map = {k: sum(v) / len(v) for k, v in buckets_load.items() if v}
         pv_map = {k: sum(v) / len(v) for k, v in buckets_pv.items() if v}
@@ -712,7 +831,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             return ("", 204)
 
         payload = request.get_json(silent=True) or {}
-        history_file = payload.get("history_file", "虚拟电厂_24h15min_数据.csv")
+        history_file = payload.get("history_file", "vpp_24h15min_data.csv")
         horizon_hours = float(payload.get("horizon_hours", 12))
         step_minutes = int(payload.get("step_minutes", 15))
         window_hours = float(payload.get("window_hours", 24))
@@ -753,7 +872,7 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             root_dir = Path(__file__).resolve().parents[1]
             if str(root_dir) not in sys.path:
                 sys.path.insert(0, str(root_dir))
-            from predict.lstm import forecast_recent_window  # type: ignore
+            from predict.lstm.lstm_model import forecast_recent_window  # type: ignore
         except Exception as exc:
             return jsonify(
                 {
@@ -764,12 +883,12 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             ), 500
 
         lookback = int(payload.get("lookback", 32))
-        retrain = bool(payload.get("retrain", False))
+        retrain = bool(payload.get("retrain", True))
         try:
             with tempfile.NamedTemporaryFile("w", encoding="utf-8-sig", newline="", suffix=".csv", delete=False) as handle:
                 writer = csv.DictWriter(
                     handle,
-                    fieldnames=["Datetime", "时间_小时", "时间_时段", "光伏出力_kW", "负荷消耗_kW", "实时电价_元/kWh"],
+                    fieldnames=["Datetime", "Hour", "Period", "PV_kW", "Load_kW", "Price_CNY_kWh"],
                 )
                 writer.writeheader()
                 writer.writerows(recent)
@@ -800,8 +919,8 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             return jsonify({"ok": False, "error": "missing Load/PV predictions"}), 500
 
         if step_minutes == 1:
-            recent_load = [_safe_float(row.get("负荷消耗_kW")) or 0.0 for row in recent]
-            recent_pv = [_safe_float(row.get("光伏出力_kW")) or 0.0 for row in recent]
+            recent_load = [_safe_float(row.get("Load_kW")) or 0.0 for row in recent]
+            recent_pv = [_safe_float(row.get("PV_kW")) or 0.0 for row in recent]
             if len(recent_load) < steps:
                 reps = int(math.ceil(steps / max(1, len(recent_load))))
                 recent_load = (recent_load * reps)[:steps]
@@ -812,9 +931,9 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             load_map, pv_map, _ = _build_hourly_maps(recent)
             load_pred_list = [float(v) for v in load_preds]
             pv_pred_list = [float(v) for v in pv_preds]
-            if _needs_baseline_fallback(load_pred_list, recent, "负荷消耗_kW"):
+            if _needs_baseline_fallback(load_pred_list, recent, "Load_kW"):
                 load_pred_list = [_nearest_lookup(load_map, (last_hour + step_h * i) % 24.0) for i in range(1, steps + 1)]
-            if _needs_baseline_fallback(pv_pred_list, recent, "光伏出力_kW"):
+            if _needs_baseline_fallback(pv_pred_list, recent, "PV_kW"):
                 pv_pred_list = [_nearest_lookup(pv_map, (last_hour + step_h * i) % 24.0) for i in range(1, steps + 1)]
 
         last_dt = _parse_row_datetime(last_row)
@@ -864,17 +983,238 @@ def create_app(agent: DeepSeekAgent) -> Flask:
             }
         )
 
+    @app.route("/predict12h/enhanced", methods=["POST", "OPTIONS"])
+    def predict12h_enhanced():
+        if request.method == "OPTIONS":
+            return ("", 204)
+
+        payload = request.get_json(silent=True) or {}
+        history_file = payload.get("history_file", "vpp_24h15min_data.csv")
+        horizon_hours = float(payload.get("horizon_hours", 12))
+        step_minutes = int(payload.get("step_minutes", 15))
+        external_text = payload.get("external_text", "")
+        explain = bool(payload.get("explain", True))
+        lookback = int(payload.get("lookback", 32))
+        retrain = bool(payload.get("retrain", False))
+
+        if horizon_hours <= 0:
+            return jsonify({"ok": False, "error": "horizon_hours must be > 0"}), 400
+        if step_minutes <= 0 or 60 % step_minutes != 0:
+            return jsonify({"ok": False, "error": "step_minutes must divide 60"}), 400
+
+        steps = int(round(horizon_hours * 60 / step_minutes))
+        history_path = os.path.join(data_dir, history_file)
+        if not os.path.exists(history_path):
+            return jsonify({"ok": False, "error": f"history file not found: {history_file}"}), 400
+
+        try:
+            from predict.enhanced_predictor import EnhancedPredictor  # type: ignore
+            from llm.llm_client import LLMClient  # type: ignore
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"cannot import EnhancedPredictor: {exc}"}), 500
+
+        try:
+            llm = LLMClient()
+            predictor = EnhancedPredictor(llm_client=llm)
+            external_sources: List[str] = []
+            if external_text:
+                external_sources.append(external_text)
+
+            # Auto-enrich: search web for weather/policy if requested
+            search_query = payload.get("search_query", "")
+            if search_query:
+                try:
+                    from tools.search import search as web_search
+                    sr = web_search(search_query, max_results=3)
+                    if sr.ok and sr.results:
+                        snippets = "\n".join(f"- {r.title}: {r.snippet}" for r in sr.results)
+                        external_sources.append(f"[网络搜索结果]\n{snippets}")
+                except Exception:
+                    pass
+
+            # Auto-enrich: query local knowledge base
+            rag_question = payload.get("rag_query", "")
+            if rag_question:
+                try:
+                    from tools.rag import rag_query as local_rag
+                    rr = local_rag(rag_question, top_k=3, generate_answer=False)
+                    if rr.ok and rr.chunks:
+                        kb_text = "\n".join(f"- {c.text[:200]}" for c in rr.chunks)
+                        external_sources.append(f"[知识库检索结果]\n{kb_text}")
+                except Exception:
+                    pass
+
+            result = predictor.run(
+                csv_path=history_path,
+                targets=["Load", "PV"],
+                steps=steps,
+                lookback=lookback,
+                method="lstm",
+                retrain=retrain,
+                external_sources=external_sources or None,
+                explain=explain,
+            )
+        except Exception as exc:
+            return jsonify({"ok": False, "error": f"enhanced prediction failed: {exc}"}), 500
+
+        if not result.ok:
+            return jsonify({"ok": False, "error": result.message, "warnings": result.warnings}), 400
+
+        saved_files: List[str] = []
+        forecast_to_save = result.corrected_forecast if result.corrected_forecast else result.raw_forecast
+
+        load_vals = forecast_to_save.get("Load", [])
+        pv_vals = forecast_to_save.get("PV", [])
+
+        if load_vals:
+            step_h = step_minutes / 60.0
+            rows = []
+            for i in range(len(load_vals)):
+                dt_text = f"T+{(i+1)*step_minutes}min"
+                rows.append(f"{dt_text},{load_vals[i]:.4f}")
+            csv_text = "Datetime,Load_Forecast\n" + "\n".join(rows)
+            wr = write_data_csv("output/Load_forecast_12h.csv", csv_text, data_dir)
+            if wr.ok:
+                saved_files.append(wr.filename)
+
+        if pv_vals:
+            rows = []
+            for i in range(len(pv_vals)):
+                dt_text = f"T+{(i+1)*step_minutes}min"
+                rows.append(f"{dt_text},{pv_vals[i]:.4f}")
+            csv_text = "Datetime,PV_Forecast\n" + "\n".join(rows)
+            wr = write_data_csv("output/PV_forecast_12h.csv", csv_text, data_dir)
+            if wr.ok:
+                saved_files.append(wr.filename)
+
+        return jsonify({
+            "ok": True,
+            "files": saved_files,
+            "explanation": result.explanation,
+            "corrections": {
+                "load_multiplier": result.stats.get("correction_factors", {}).get("load", 1.0),
+                "pv_multiplier": result.stats.get("correction_factors", {}).get("pv", 1.0),
+                "reason": result.correction_reason,
+            },
+            "warnings": result.warnings,
+            "stats": result.stats,
+        })
+
+    # ─── Web Search ───────────────────────────────────────────────────────
+    @app.route("/search", methods=["POST", "OPTIONS"])
+    def web_search():
+        if request.method == "OPTIONS":
+            return ("", 204)
+
+        payload = request.get_json(silent=True) or {}
+        query = payload.get("query", "").strip()
+        engine = payload.get("engine", "auto")
+        max_results = int(payload.get("max_results", 5))
+
+        if not query:
+            return jsonify({"ok": False, "error": "query is required"}), 400
+
+        try:
+            from tools.search import search
+            result = search(query, engine=engine, max_results=max_results)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
+        return jsonify({
+            "ok": result.ok,
+            "query": result.query,
+            "engine": result.engine,
+            "results": [
+                {"title": r.title, "url": r.url, "snippet": r.snippet}
+                for r in result.results
+            ],
+            "error": result.error,
+        })
+
+    # ─── Web Fetch ────────────────────────────────────────────────────────
+    @app.route("/fetch", methods=["POST", "OPTIONS"])
+    def web_fetch():
+        if request.method == "OPTIONS":
+            return ("", 204)
+
+        payload = request.get_json(silent=True) or {}
+        url = payload.get("url", "").strip()
+        max_chars = int(payload.get("max_chars", 8000))
+
+        if not url:
+            return jsonify({"ok": False, "error": "url is required"}), 400
+
+        try:
+            from tools.fetch import fetch_url
+            result = fetch_url(url, max_chars=max_chars)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
+        return jsonify({
+            "ok": result.ok,
+            "url": result.url,
+            "title": result.title,
+            "content": result.content,
+            "content_length": result.content_length,
+            "error": result.error,
+        })
+
+    # ─── RAG Knowledge Base ───────────────────────────────────────────────
+    @app.route("/rag/query", methods=["POST", "OPTIONS"])
+    def rag_query_endpoint():
+        if request.method == "OPTIONS":
+            return ("", 204)
+
+        payload = request.get_json(silent=True) or {}
+        question = payload.get("question", "").strip()
+        top_k = int(payload.get("top_k", 5))
+        generate_answer = bool(payload.get("generate_answer", True))
+
+        if not question:
+            return jsonify({"ok": False, "error": "question is required"}), 400
+
+        try:
+            from tools.rag import rag_query
+            result = rag_query(question, top_k=top_k, generate_answer=generate_answer)
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
+        return jsonify({
+            "ok": result.ok,
+            "query": result.query,
+            "answer": result.answer,
+            "chunks": [
+                {"text": c.text[:300], "source": c.source}
+                for c in result.chunks
+            ],
+            "error": result.error,
+        })
+
+    @app.route("/rag/sources", methods=["GET"])
+    def rag_sources():
+        try:
+            from tools.rag import get_knowledge_base
+            kb = get_knowledge_base()
+            return jsonify({
+                "ok": True,
+                "chunk_count": kb.chunk_count,
+                "sources": kb.sources,
+                "vector_search": kb._use_vector,
+            })
+        except Exception as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 500
+
     return app
 
 
 def run_server(host: str, port: int) -> None:
-    agent = DeepSeekAgent()
+    agent = ChatAgent()
     app = create_app(agent)
     app.run(host=host, port=port)
 
 
 def run_demo() -> None:
-    agent = DeepSeekAgent()
+    agent = ChatAgent()
     messages = [
         {"role": "system", "content": "你是一个简洁的助手。"},
         {"role": "user", "content": "用一句话介绍深度学习。"},

@@ -1,14 +1,14 @@
 {
   "kind": "realtime-simulator",
-  "revision": 43,
-  "sim_step": 43,
-  "latest_slot": 41,
-  "latest_hour": 0.68,
-  "latest_datetime": "2026-03-16T16:34:00",
+  "revision": 61212,
+  "sim_step": 61212,
+  "latest_slot": 730,
+  "latest_hour": 12.17,
+  "latest_datetime": "2026-04-28T04:03:00",
   "window_days": 30,
   "step_minutes": 1,
   "tick_seconds": 1.0,
-  "target_file": "D:\\DeskFiles\\LLM_project\\frontend\\data\\虚拟电厂_24h15min_数据.csv",
-  "updated_at": "2026-03-16T08:34:56.666808+00:00",
+  "target_file": "/mnt/afs_agents/sujiaqi/workspace/frontend/data/虚拟电厂_24h15min_数据.csv",
+  "updated_at": "2026-04-28T04:03:26.149541+00:00",
   "backend_sync": {}
 }

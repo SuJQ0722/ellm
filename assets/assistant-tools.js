@@ -1,5 +1,29 @@
 (function initAssistantTools(global) {
-  const API_ROOT = 'http://127.0.0.1:8000';
+  function resolveApiRoot() {
+    const fromGlobal = typeof global.ASSISTANT_API_ROOT === 'string' ? global.ASSISTANT_API_ROOT : '';
+    const fromStorage = typeof global.localStorage?.getItem === 'function'
+      ? global.localStorage.getItem('assistant.apiRoot')
+      : '';
+    const fromQuery = (() => {
+      try {
+        const params = new URLSearchParams(global.location?.search || '');
+        return params.get('api') || '';
+      } catch (error) {
+        return '';
+      }
+    })();
+
+    const candidate = String(fromGlobal || fromStorage || fromQuery || '').trim();
+    if (candidate) {
+      return candidate.replace(/\/$/, '');
+    }
+
+    const protocol = global.location?.protocol || 'http:';
+    const hostname = global.location?.hostname || '127.0.0.1';
+    return `${protocol}//${hostname}:8000`;
+  }
+
+  const API_ROOT = resolveApiRoot();
   const MAX_FILE_CHARS = 200000;
 
   const DEFAULT_TOOL_DEFINITIONS = [
@@ -40,6 +64,30 @@
       requiresConfirmation: true,
       parameters: ['targetPath', 'prompt'],
     },
+    {
+      name: 'webSearch',
+      label: '联网搜索',
+      description: '搜索互联网获取电力市场、天气、政策等实时信息。',
+      danger: 'safe',
+      requiresConfirmation: false,
+      parameters: ['query', 'engine', 'max_results'],
+    },
+    {
+      name: 'fetchPage',
+      label: '抓取网页',
+      description: '获取指定URL的网页内容，提取正文文本。',
+      danger: 'safe',
+      requiresConfirmation: false,
+      parameters: ['url', 'max_chars'],
+    },
+    {
+      name: 'queryKnowledgeBase',
+      label: '知识库检索',
+      description: '从本地知识库（政策文档、技术手册、系统参数）中检索相关信息。',
+      danger: 'safe',
+      requiresConfirmation: false,
+      parameters: ['question', 'top_k'],
+    },
   ];
 
   function truncateText(text) {
@@ -67,6 +115,32 @@
     return `${label}: 均值 ${stat.avg ?? '-'}，峰值 ${stat.max ?? '-'}`;
   }
 
+  function normalizePathCandidate(rawPath) {
+    return String(rawPath || '').replace(/\\/g, '/').trim().replace(/^\.?\//, '');
+  }
+
+  function resolveDataPath(rawPath) {
+    const normalized = normalizePathCandidate(rawPath);
+    if (!normalized) {
+      throw new Error('路径不能为空');
+    }
+    if (normalized.includes('..')) {
+      throw new Error('路径不能包含 ..');
+    }
+    if (normalized.startsWith('data/')) {
+      return normalized;
+    }
+    if (normalized.startsWith('output/')) {
+      return `data/${normalized}`;
+    }
+    if (normalized.includes('/')) {
+      return `data/${normalized}`;
+    }
+    return /\.[a-z0-9]+$/i.test(normalized)
+      ? `data/${normalized}`
+      : `data/output/${normalized}`;
+  }
+
   function formatDashboardSummary(snapshot) {
     if (!snapshot) return '当前还没有可用的页面状态。';
 
@@ -78,9 +152,10 @@
       );
     }
     if (snapshot.kpis) {
+      const generationStat = snapshot.kpis.generation || snapshot.kpis.pv || null;
       sections.push(
         formatStatBlock('负荷', snapshot.kpis.load),
-        formatStatBlock('光伏', snapshot.kpis.pv),
+        formatStatBlock('本地发电', generationStat),
         formatStatBlock('电价', snapshot.kpis.price),
       );
     }
@@ -138,10 +213,11 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          history_file: '虚拟电厂_24h15min_数据.csv',
+          history_file: 'vpp_24h15min_data.csv',
           window_hours: 24,
           horizon_hours: 12,
-          step_minutes: 1,
+          step_minutes: 15,
+          retrain: true,
           ...args,
         }),
         signal,
@@ -153,15 +229,16 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          history_file: '虚拟电厂_24h15min_数据.csv',
+          history_file: 'vpp_24h15min_data.csv',
           load_forecast: 'output/Load_forecast_12h.csv',
           pv_forecast: 'output/PV_forecast_12h.csv',
           output_file: 'output/Market_decision_12h.csv',
           horizon_hours: 12,
-          step_minutes: 1,
+          step_minutes: 15,
           window_hours: 24,
-          capacity_kwh: 200,
-          p_max_kw: 100,
+          capacity_kwh: 1600,
+          p_max_kw: 400,
+          objective: 'economic',
           ...args,
         }),
         signal,
@@ -169,11 +246,8 @@
     }
 
     async function readDataFile(args = {}, signal) {
-      const normalized = String(args.path || '').replace(/\\/g, '/').trim();
-      if (!normalized.startsWith('data/') || normalized.includes('..')) {
-        throw new Error('路径必须以 data/ 开头，且不能包含 ..');
-      }
-      const response = await fetch(encodeURI(`./${normalized}`), {
+      const resolved = resolveDataPath(args.path);
+      const response = await fetch(encodeURI(`./${resolved}`), {
         cache: 'no-store',
         signal,
       });
@@ -184,8 +258,8 @@
       const { text, truncated } = truncateText(rawText);
       return {
         ok: true,
-        path: normalized,
-        name: normalized.split('/').pop() || normalized,
+        path: resolved,
+        name: resolved.split('/').pop() || resolved,
         size: rawText.length,
         text,
         truncated,
@@ -201,7 +275,7 @@
           prompt: args.prompt,
           messages: args.messages || [],
           temperature: args.temperature ?? 0.4,
-          max_tokens: args.max_tokens ?? 768,
+          max_tokens: args.max_tokens ?? 6144,
         }),
         signal,
       });
@@ -232,6 +306,38 @@
             ...args,
             messages: context.messages || [],
           }, signal);
+        case 'webSearch':
+          return requestJson(`${API_ROOT}/search`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              query: args.query || '',
+              engine: args.engine || 'auto',
+              max_results: args.max_results || 5,
+            }),
+            signal,
+          });
+        case 'fetchPage':
+          return requestJson(`${API_ROOT}/fetch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: args.url || '',
+              max_chars: args.max_chars || 8000,
+            }),
+            signal,
+          });
+        case 'queryKnowledgeBase':
+          return requestJson(`${API_ROOT}/rag/query`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              question: args.question || '',
+              top_k: args.top_k || 5,
+              generate_answer: true,
+            }),
+            signal,
+          });
         default:
           throw new Error(`未知工具：${name}`);
       }
@@ -246,6 +352,7 @@
       fetchToolManifest,
       formatDashboardSummary,
       planAssist,
+      resolveDataPath,
       summarizeCurrentDashboard,
       truncateText,
     };

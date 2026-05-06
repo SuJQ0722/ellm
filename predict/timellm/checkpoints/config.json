@@ -1,0 +1,19 @@
+{
+  "task_name": "long_term_forecast",
+  "seq_len": 512,
+  "pred_len": 96,
+  "label_len": 48,
+  "d_model": 32,
+  "d_ff": 128,
+  "n_heads": 8,
+  "enc_in": 7,
+  "dropout": 0.1,
+  "patch_len": 16,
+  "stride": 8,
+  "llm_model": "LLAMA",
+  "llm_dim": 4096,
+  "llm_layers": 6,
+  "llm_path": "",
+  "prompt_domain": 0,
+  "content": "The Electricity Transformer Temperature (ETT) is a crucial indicator in the electric power long-term deployment."
+}

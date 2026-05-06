@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>VPP 年度数据 Dashboard</title>
+    <title>智能能量管理系统</title>
     <link rel="stylesheet" href="./assets/style.css" />
     <script defer src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
@@ -15,109 +15,227 @@
   </head>
   <body>
     <header class="topbar">
-      <div class="topbar__left">
-        <div class="brand">VPP 年度数据 Dashboard</div>
+      <div class="topbar__intro">
+        <div class="eyebrow">INTELLIGENT ENERGY MANAGEMENT SYSTEM</div>
+        <div class="brand">智能能量管理系统</div>
         <div class="subtitle">
-          数据源：<code>data/虚拟电厂_24h15min_数据.csv</code>
-          <span class="subtitle__sep">·</span>
-          最后更新：<span id="last-updated">-</span>
+          33 节点系统全景感知、日前预测与多目标调度联动
+          <span class="subtitle__sep">|</span>
+          最近构建时间：<span id="last-updated">-</span>
         </div>
       </div>
-      <div class="topbar__right">
+      <div class="topbar__actions">
         <a class="link" href="./README.md" target="_blank" rel="noreferrer">使用说明</a>
+        <button id="hero-open-assistant" class="btn btn--primary">打开 E-Agent</button>
       </div>
     </header>
 
-    <main class="layout">
-      <section class="panel panel--dashboard">
-        <div class="section">
-          <div class="section__title">筛选与概览</div>
-          <div class="controls">
-            <div class="control">
-              <label for="start">起始 时间</label>
-              <input id="start" type="text" placeholder="YYYY/MM/DD HH:MM（例如 2026/03/16 08:00）" />
-            </div>
-            <div class="control">
-              <label for="end">结束 时间</label>
-              <input id="end" type="text" placeholder="YYYY/MM/DD HH:MM（例如 2026/03/16 20:00）" />
-            </div>
-            <div class="control">
-              <label for="metric">主图指标</label>
-              <select id="metric"></select>
-            </div>
-            <div class="control control--buttons">
-              <button id="apply" class="btn btn--primary">应用筛选</button>
-              <button id="reset" class="btn">重置</button>
-              <button id="download" class="btn">导出筛选结果 CSV</button>
-            </div>
-          </div>
+    <main class="dashboard-shell">
+      <section class="summary-strip card">
+        <div class="summary-strip__meta" id="hero-snapshot">-</div>
+        <div class="summary-strip__sub" id="hero-meta">-</div>
+        <div class="summary-strip__chips" id="hero-chips"></div>
+      </section>
 
-          <div class="kpis">
-            <div class="kpi">
-              <div class="kpi__label">行数（筛选后）</div>
-              <div class="kpi__value" id="kpi-rows">-</div>
-            </div>
-            <div class="kpi">
-              <div class="kpi__label">负荷（kW，均值/峰值）</div>
-              <div class="kpi__value" id="kpi-load">-</div>
-            </div>
-            <div class="kpi">
-              <div class="kpi__label">光伏（kW，均值/峰值）</div>
-              <div class="kpi__value" id="kpi-pv">-</div>
-            </div>
-            <div class="kpi">
-              <div class="kpi__label">实时电价（元/kWh，均值/峰值）</div>
-              <div class="kpi__value" id="kpi-price">-</div>
-            </div>
-          </div>
+      <section class="toolbar card">
+        <div class="toolbar__group">
+          <label for="start">起始时刻</label>
+          <select id="start"></select>
         </div>
-
-        <div class="grid">
-          <div class="card">
-            <div class="card__title">主图</div>
-            <div class="chart" id="chart-main"></div>
-          </div>
-
-          <div class="card">
-            <div class="card__title">负荷 / 光伏 / 电价</div>
-            <div class="chart" id="chart-mix"></div>
-          </div>
-
-          <div class="card card--full">
-            <div class="card__header">
-              <div class="card__title">预测结果（未来 12h）</div>
-              <div class="card__tools">
-                <label for="forecast-type">展示</label>
-                <select id="forecast-type"></select>
-                <button id="forecast-run" class="btn btn--primary">运行预测</button>
-              </div>
-            </div>
-            <div class="chart" id="chart-forecast"></div>
-            <div class="forecast__hint" id="forecast-hint">-</div>
-          </div>
-
-          <div class="card card--full">
-            <div class="card__header">
-              <div class="card__title">决策结果（未来 12h）</div>
-              <div class="card__tools">
-                <button id="decision-run" class="btn btn--primary">生成决策</button>
-              </div>
-            </div>
-            <div class="chart" id="chart-decision"></div>
-            <div class="forecast__hint" id="decision-hint">-</div>
-          </div>
-
-          <div class="card card--full">
-            <div class="card__title">数据预览（前 200 行）</div>
-            <div class="table-wrap">
-              <table class="table" id="table"></table>
-            </div>
-          </div>
+        <div class="toolbar__group">
+          <label for="end">结束时刻</label>
+          <select id="end"></select>
+        </div>
+        <div class="toolbar__group">
+          <label for="metric">系统主图指标</label>
+          <select id="metric"></select>
+        </div>
+        <div class="toolbar__group">
+          <label for="topology-filter">拓扑筛选</label>
+          <select id="topology-filter"></select>
+        </div>
+        <div class="toolbar__group">
+          <label for="decision-objective">调度目标</label>
+          <select id="decision-objective">
+            <option value="economic">经济优先</option>
+            <option value="low_carbon">低碳优先</option>
+            <option value="load_priority">满足负荷优先</option>
+          </select>
+        </div>
+        <div class="toolbar__actions">
+          <button id="apply" class="btn btn--primary">应用筛选</button>
+          <button id="reset" class="btn">重置</button>
+          <button id="download" class="btn">导出区间 CSV</button>
         </div>
       </section>
 
-      <aside class="panel panel--assistant">
-        <div class="assistant__title">E-Agent</div>
+      <section class="kpis">
+        <article class="kpi">
+          <div class="kpi__label">系统总负荷（均值 / 峰值）</div>
+          <div class="kpi__value" id="kpi-load">-</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi__label">本地发电（均值 / 峰值）</div>
+          <div class="kpi__value" id="kpi-generation">-</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi__label">净负荷（最小 / 最大）</div>
+          <div class="kpi__value" id="kpi-net">-</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi__label">边际电价代理（均值 / 峰值）</div>
+          <div class="kpi__value" id="kpi-price">-</div>
+        </article>
+        <article class="kpi">
+          <div class="kpi__label">可再生渗透率（均值）</div>
+          <div class="kpi__value" id="kpi-renewable">-</div>
+        </article>
+      </section>
+
+      <section class="dashboard-grid">
+        <article class="card card--overview card--span-2">
+          <div class="card__header">
+            <div>
+              <div class="card__eyebrow">Actual vs Day-Ahead</div>
+              <div class="card__title">系统时序主图</div>
+            </div>
+          </div>
+          <div class="chart" id="chart-main"></div>
+        </article>
+
+        <article class="card card--topology">
+          <div class="card__header card__header--space">
+            <div>
+              <div class="card__eyebrow">Interactive Topology</div>
+              <div class="card__title">33 节点物理拓扑</div>
+            </div>
+            <div class="card__tools">
+              <label for="topology-time">快照时刻</label>
+              <select id="topology-time"></select>
+            </div>
+          </div>
+          <div class="topology-stage">
+            <div class="topology-stage__overlay">
+              <div class="topology-stage__title">点击节点即可联动下方与右侧视图</div>
+              <div class="topology-stage__desc">支持拖拽、缩放、按节点类型筛选，联络开关支路会以虚线高亮显示。</div>
+            </div>
+            <div class="chart chart--topology" id="chart-topology"></div>
+          </div>
+          <div class="topology-legend" id="topology-legend"></div>
+        </article>
+
+        <article class="card card--node">
+          <div class="card__header card__header--space">
+            <div>
+              <div class="card__eyebrow">Selected Node</div>
+              <div class="card__title" id="node-detail-title">节点详情</div>
+            </div>
+            <div class="card__tools">
+              <label for="node-forecast-metric">预测指标</label>
+              <select id="node-forecast-metric"></select>
+            </div>
+          </div>
+          <div class="node-detail">
+            <div class="node-detail__meta" id="node-detail-meta">-</div>
+            <div class="node-detail__stats" id="node-detail-stats"></div>
+            <div class="forecast__hint" id="node-forecast-hint">-</div>
+          </div>
+          <div class="chart chart--node" id="chart-node"></div>
+        </article>
+
+        <article class="card card--balance">
+          <div class="card__header">
+            <div>
+              <div class="card__eyebrow">Power Balance</div>
+              <div class="card__title">系统功率平衡</div>
+            </div>
+          </div>
+          <div class="chart" id="chart-mix"></div>
+        </article>
+
+        <article class="card card--forecast">
+          <div class="card__header card__header--space">
+            <div>
+              <div class="card__eyebrow">Forecast</div>
+              <div class="card__title">未来 12h 预测</div>
+            </div>
+            <div class="card__tools">
+              <label for="forecast-type">展示内容</label>
+              <select id="forecast-type"></select>
+              <button id="forecast-run" class="btn btn--primary">运行预测</button>
+            </div>
+          </div>
+          <div class="chart" id="chart-forecast"></div>
+          <div class="forecast__hint" id="forecast-hint">-</div>
+        </article>
+
+        <article class="card card--decision">
+          <div class="card__header card__header--space">
+            <div>
+              <div class="card__eyebrow">Decision</div>
+              <div class="card__title">未来 12h 多目标调度</div>
+            </div>
+            <div class="card__tools card__tools--decision">
+              <span class="decision-pill" id="decision-objective-badge">经济优先</span>
+              <button id="decision-run" class="btn btn--primary">生成决策</button>
+            </div>
+          </div>
+          <div class="chart" id="chart-decision"></div>
+          <div class="forecast__hint" id="decision-hint">-</div>
+        </article>
+
+        <article class="card card--snapshot-table">
+          <div class="card__header">
+            <div>
+              <div class="card__eyebrow">Node Snapshot</div>
+              <div class="card__title">当前时刻节点快照</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table" id="node-table"></table>
+          </div>
+        </article>
+
+        <article class="card card--preview">
+          <div class="card__header">
+            <div>
+              <div class="card__eyebrow">System Preview</div>
+              <div class="card__title">系统聚合数据预览</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table" id="table"></table>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <div class="assistant-ambient" id="assistant-ambient" aria-live="polite"></div>
+
+    <button id="assistant-toggle" class="assistant-fab" aria-label="打开 E-Agent">
+      <span class="assistant-fab__dot"></span>
+      <span class="assistant-fab__label">E-Agent</span>
+    </button>
+
+    <aside class="assistant-shell" id="assistant-shell" hidden>
+      <div class="assistant-shell__backdrop" id="assistant-backdrop"></div>
+      <section class="assistant-shell__panel" role="dialog" aria-modal="false" aria-label="E-Agent">
+        <div class="assistant-shell__tail"></div>
+
+        <div class="assistant__titlebar">
+          <div>
+            <div class="assistant__title">E-Agent</div>
+            <div class="assistant__subtitle">自动识别风险、补动作、跑预测并生成多目标调度建议</div>
+          </div>
+          <button id="assistant-close" class="btn">关闭</button>
+        </div>
+
+        <div class="assistant__quick-actions">
+          <button class="btn" data-assistant-quick="summary">页面摘要</button>
+          <button class="btn" data-assistant-quick="forecast">运行预测</button>
+          <button class="btn" data-assistant-quick="decision">生成决策</button>
+        </div>
+
         <div class="assistant__panel">
           <div class="assistant__toolbar">
             <div class="assistant__mode">
@@ -137,6 +255,7 @@
             </div>
             <button id="assistant-cancel-task" class="btn">中断执行</button>
           </div>
+
           <div class="assistant__approval" id="assistant-approval" hidden>
             <div class="assistant__approval-title">待确认动作</div>
             <div class="assistant__approval-text" id="assistant-approval-text"></div>
@@ -145,62 +264,71 @@
               <button id="assistant-reject" class="btn">拒绝</button>
             </div>
           </div>
-          <div class="assistant__section">
-            <div class="assistant__section-title">建议</div>
-            <div class="assistant__suggestions" id="assistant-suggestions"></div>
+
+          <div class="assistant__content">
+            <div class="assistant__column assistant__column--messages">
+              <div class="assistant__section">
+                <div class="assistant__section-title">对话</div>
+                <div class="assistant__messages" id="assistant-messages"></div>
+              </div>
+            </div>
+
+            <div class="assistant__column assistant__column--side">
+              <div class="assistant__section">
+                <div class="assistant__section-title">自动建议与风险告警</div>
+                <div class="assistant__suggestions" id="assistant-suggestions"></div>
+              </div>
+              <div class="assistant__section">
+                <div class="assistant__section-title">任务状态</div>
+                <div class="assistant__tasks" id="assistant-tasks"></div>
+              </div>
+            </div>
           </div>
-          <div class="assistant__section assistant__section--messages">
-            <div class="assistant__section-title">对话</div>
-            <div class="assistant__messages" id="assistant-messages"></div>
-          </div>
-          <div class="assistant__section">
-            <div class="assistant__section-title">任务</div>
-            <div class="assistant__tasks" id="assistant-tasks"></div>
-          </div>
-          <div class="assistant__controls">
+
+          <div class="assistant__composer">
             <textarea
               id="assistant-input"
-              placeholder="输入目标或问题，回车发送；Shift+回车换行"
+              placeholder="直接说你的目标，例如“帮我分析当前风险”“重跑预测后生成低碳优先决策”“读取最新系统摘要”"
               rows="3"
             ></textarea>
             <div class="assistant__actions">
               <button id="assistant-send" class="btn btn--primary">发送</button>
               <button id="assistant-clear" class="btn">清空</button>
             </div>
+          </div>
+
+          <details class="assistant__advanced">
+            <summary>高级文件工具</summary>
             <div class="assistant__files">
               <div class="assistant__file-row">
-                <label for="assistant-file">上传文件</label>
+                <label for="assistant-file">上传参考文件</label>
                 <input id="assistant-file" type="file" multiple />
               </div>
-              <div class="assistant__file-row assistant__file-row--path">
-                <label for="assistant-path">读取 data/ 路径</label>
+
+              <div class="assistant__file-row">
+                <label for="assistant-path">读取数据文件</label>
                 <div class="assistant__file-path">
-                  <input id="assistant-path" type="text" value="data/虚拟电厂_24h15min_数据.csv" />
+                  <input id="assistant-path" type="text" value="33bus_topology_dataset.json" placeholder="直接输入文件名即可，路径会自动匹配" />
                   <button id="assistant-load" class="btn">读取</button>
                 </div>
               </div>
-              <div class="assistant__file-row assistant__file-row--fixed">
-                <label for="assistant-target">固定写入目标</label>
+
+              <div class="assistant__file-row">
+                <label for="assistant-target">写入目标</label>
                 <div class="assistant__file-target">
                   <select id="assistant-target"></select>
                   <button id="assistant-write-target" class="btn">写入所选文件</button>
                 </div>
               </div>
-              <div class="assistant__file-list" id="assistant-files"></div>
-              <div class="assistant__file-hint" id="assistant-file-hint">仅允许读取 data/ 目录下的文件；写文件会按自治级别决定是否先确认。</div>
-            </div>
-            <div class="assistant__status" id="assistant-status">未连接</div>
-          </div>
-        </div>
-      </aside>
-    </main>
 
-    <footer class="footer">
-      <div>
-        提示：本页面需要通过静态服务器访问（不要直接双击打开），否则浏览器可能阻止读取 CSV。
-      </div>
-    </footer>
+              <div class="assistant__file-list" id="assistant-files"></div>
+              <div class="assistant__file-hint" id="assistant-file-hint">支持直接输入文件名，系统会自动在数据目录里匹配。</div>
+            </div>
+          </details>
+
+          <div class="assistant__status" id="assistant-status">未连接</div>
+        </div>
+      </section>
+    </aside>
   </body>
 </html>
-
-

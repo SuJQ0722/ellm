@@ -10,12 +10,16 @@
 
   function createAssistantUI() {
     const refs = {
+      ambientEl: document.getElementById('assistant-ambient'),
       approvalEl: document.getElementById('assistant-approval'),
       approvalTextEl: document.getElementById('assistant-approval-text'),
       approveEl: document.getElementById('assistant-approve'),
+      assistantShellEl: document.getElementById('assistant-shell'),
+      backdropEl: document.getElementById('assistant-backdrop'),
       autonomyEl: document.getElementById('assistant-autonomy'),
       cancelTaskEl: document.getElementById('assistant-cancel-task'),
       clearEl: document.getElementById('assistant-clear'),
+      closeEl: document.getElementById('assistant-close'),
       fileEl: document.getElementById('assistant-file'),
       fileHintEl: document.getElementById('assistant-file-hint'),
       filesEl: document.getElementById('assistant-files'),
@@ -24,14 +28,32 @@
       messagesEl: document.getElementById('assistant-messages'),
       modeEl: document.getElementById('assistant-mode'),
       pathEl: document.getElementById('assistant-path'),
+      quickActionEls: Array.from(document.querySelectorAll('[data-assistant-quick]')),
       rejectEl: document.getElementById('assistant-reject'),
       sendEl: document.getElementById('assistant-send'),
       statusEl: document.getElementById('assistant-status'),
       suggestionsEl: document.getElementById('assistant-suggestions'),
       targetEl: document.getElementById('assistant-target'),
       tasksEl: document.getElementById('assistant-tasks'),
+      toggleEl: document.getElementById('assistant-toggle'),
       writeTargetEl: document.getElementById('assistant-write-target'),
     };
+
+    let isOpen = false;
+
+    function setPanelOpen(nextOpen) {
+      isOpen = Boolean(nextOpen);
+      if (refs.assistantShellEl) {
+        refs.assistantShellEl.hidden = !isOpen;
+        refs.assistantShellEl.classList.toggle('is-open', isOpen);
+      }
+      if (refs.toggleEl) {
+        refs.toggleEl.classList.toggle('is-active', isOpen);
+      }
+      if (refs.ambientEl) {
+        refs.ambientEl.classList.toggle('is-muted', isOpen);
+      }
+    }
 
     function setStatus(text) {
       if (refs.statusEl) refs.statusEl.textContent = text;
@@ -50,9 +72,7 @@
 
     function setTargetOptions(targets) {
       if (!refs.targetEl) return;
-      refs.targetEl.innerHTML = targets.map((item) => (
-        `<option value="${item.value}">${item.label}</option>`
-      )).join('');
+      refs.targetEl.innerHTML = targets.map((item) => `<option value="${item.value}">${item.label}</option>`).join('');
     }
 
     function renderMessages(messages) {
@@ -70,14 +90,14 @@
     function renderFiles(attachments) {
       if (!refs.filesEl) return;
       if (!attachments.length) {
-        refs.filesEl.innerHTML = '<div class="assistant__file-sub">未加载文件。</div>';
+        refs.filesEl.innerHTML = '<div class="assistant__file-sub">暂未载入参考文件。</div>';
         return;
       }
       refs.filesEl.innerHTML = attachments.map((item) => `
         <div class="assistant__file-item">
           <div class="assistant__file-meta">
             <div class="assistant__file-name">${item.name}</div>
-            <div class="assistant__file-sub">${item.source} · ${item.sizeLabel}${item.truncated ? ' · 已截断' : ''}</div>
+            <div class="assistant__file-sub">${item.source} | ${item.sizeLabel}${item.truncated ? ' | 已截断' : ''}</div>
           </div>
           <button class="btn" data-remove-attachment="${item.id}">移除</button>
         </div>
@@ -87,7 +107,7 @@
     function renderSuggestions(suggestions) {
       if (!refs.suggestionsEl) return;
       if (!suggestions.length) {
-        refs.suggestionsEl.innerHTML = '<div class="assistant__empty">暂时没有新的建议。</div>';
+        refs.suggestionsEl.innerHTML = '<div class="assistant__empty">当前没有新的建议，E-Agent 会持续盯着风险与机会。</div>';
         return;
       }
       refs.suggestionsEl.innerHTML = suggestions.map((item) => `
@@ -126,21 +146,89 @@
       }
       refs.approvalEl.hidden = false;
       refs.approvalTextEl.textContent = pendingApproval.text;
+      setPanelOpen(true);
+    }
+
+    function renderAmbient(suggestions = [], statusText = '', tasks = []) {
+      if (!refs.ambientEl) return;
+      const runningTask = tasks.slice().reverse().find((task) => task.status === 'running');
+      const topSuggestions = suggestions.slice(0, 2);
+
+      if (runningTask) {
+        refs.ambientEl.innerHTML = `
+          <div class="assistant-ambient__card assistant-ambient__card--status" data-ambient-open="panel">
+            <div class="assistant-ambient__tag">E-Agent 正在处理</div>
+            <div class="assistant-ambient__title">${runningTask.title}</div>
+            <div class="assistant-ambient__body">${runningTask.detail || '正在执行自动动作。'}</div>
+          </div>
+        `;
+        return;
+      }
+
+      if (!topSuggestions.length) {
+        refs.ambientEl.innerHTML = `
+          <div class="assistant-ambient__card assistant-ambient__card--soft" data-ambient-open="panel">
+            <div class="assistant-ambient__tag">E-Agent</div>
+            <div class="assistant-ambient__title">${statusText || '在线'}</div>
+            <div class="assistant-ambient__body">我会持续观察预测、调度与节点风险，点击即可对话。</div>
+          </div>
+        `;
+        return;
+      }
+
+      refs.ambientEl.innerHTML = topSuggestions.map((item) => `
+        <div class="assistant-ambient__card assistant-ambient__card--${item.severity || 'info'}" data-ambient-open="panel">
+          <div class="assistant-ambient__tag">${item.severity === 'warn' ? '风险提醒' : '自动建议'}</div>
+          <div class="assistant-ambient__title">${item.title}</div>
+          <div class="assistant-ambient__body">${item.body}</div>
+          ${item.action ? `<button class="btn btn--primary" data-ambient-action="${item.id}">${item.actionLabel || '处理'}</button>` : ''}
+        </div>
+      `).join('');
     }
 
     function bind(handlers) {
-      if (refs.sendEl) {
-        refs.sendEl.addEventListener('click', () => handlers.onSend?.());
+      if (refs.toggleEl) {
+        refs.toggleEl.addEventListener('click', () => {
+          setPanelOpen(!isOpen);
+          handlers.onToggleOpen?.(isOpen);
+        });
       }
-      if (refs.clearEl) {
-        refs.clearEl.addEventListener('click', () => handlers.onClear?.());
+      if (refs.closeEl) {
+        refs.closeEl.addEventListener('click', () => {
+          setPanelOpen(false);
+          handlers.onToggleOpen?.(false);
+        });
       }
-      if (refs.modeEl) {
-        refs.modeEl.addEventListener('change', () => handlers.onModeChange?.(refs.modeEl.value));
+      if (refs.backdropEl) {
+        refs.backdropEl.addEventListener('click', () => {
+          setPanelOpen(false);
+          handlers.onToggleOpen?.(false);
+        });
       }
-      if (refs.autonomyEl) {
-        refs.autonomyEl.addEventListener('change', () => handlers.onAutonomyChange?.(refs.autonomyEl.value));
+      if (refs.ambientEl) {
+        refs.ambientEl.addEventListener('click', (event) => {
+          const actionButton = event.target.closest('[data-ambient-action]');
+          if (actionButton) {
+            event.stopPropagation();
+            handlers.onSuggestionAction?.(actionButton.getAttribute('data-ambient-action'));
+            setPanelOpen(true);
+            return;
+          }
+          const openTarget = event.target.closest('[data-ambient-open]');
+          if (openTarget) {
+            setPanelOpen(true);
+            handlers.onToggleOpen?.(true);
+          }
+        });
       }
+      global.addEventListener('assistant:open', () => {
+        setPanelOpen(true);
+        handlers.onToggleOpen?.(true);
+      });
+      if (refs.sendEl) refs.sendEl.addEventListener('click', () => handlers.onSend?.());
+      if (refs.clearEl) refs.clearEl.addEventListener('click', () => handlers.onClear?.());
+      if (refs.modeEl) refs.modeEl.addEventListener('change', () => handlers.onModeChange?.(refs.modeEl.value));
+      if (refs.autonomyEl) refs.autonomyEl.addEventListener('change', () => handlers.onAutonomyChange?.(refs.autonomyEl.value));
       if (refs.inputEl) {
         refs.inputEl.addEventListener('keydown', (event) => {
           if (event.key === 'Enter' && !event.shiftKey) {
@@ -150,25 +238,13 @@
         });
       }
       if (refs.fileEl) {
-        refs.fileEl.addEventListener('change', () => {
-          handlers.onUploadFiles?.(Array.from(refs.fileEl.files || []));
-        });
+        refs.fileEl.addEventListener('change', () => handlers.onUploadFiles?.(Array.from(refs.fileEl.files || [])));
       }
-      if (refs.loadEl) {
-        refs.loadEl.addEventListener('click', () => handlers.onLoadPath?.());
-      }
-      if (refs.writeTargetEl) {
-        refs.writeTargetEl.addEventListener('click', () => handlers.onWriteTarget?.());
-      }
-      if (refs.approveEl) {
-        refs.approveEl.addEventListener('click', () => handlers.onApprove?.());
-      }
-      if (refs.rejectEl) {
-        refs.rejectEl.addEventListener('click', () => handlers.onReject?.());
-      }
-      if (refs.cancelTaskEl) {
-        refs.cancelTaskEl.addEventListener('click', () => handlers.onCancelRun?.());
-      }
+      if (refs.loadEl) refs.loadEl.addEventListener('click', () => handlers.onLoadPath?.());
+      if (refs.writeTargetEl) refs.writeTargetEl.addEventListener('click', () => handlers.onWriteTarget?.());
+      if (refs.approveEl) refs.approveEl.addEventListener('click', () => handlers.onApprove?.());
+      if (refs.rejectEl) refs.rejectEl.addEventListener('click', () => handlers.onReject?.());
+      if (refs.cancelTaskEl) refs.cancelTaskEl.addEventListener('click', () => handlers.onCancelRun?.());
       if (refs.filesEl) {
         refs.filesEl.addEventListener('click', (event) => {
           const button = event.target.closest('[data-remove-attachment]');
@@ -190,6 +266,12 @@
           handlers.onCancelRun?.();
         });
       }
+      refs.quickActionEls.forEach((button) => {
+        button.addEventListener('click', () => {
+          handlers.onQuickAction?.(button.getAttribute('data-assistant-quick'));
+          setPanelOpen(true);
+        });
+      });
     }
 
     function getInputValue() {
@@ -229,6 +311,7 @@
       getMode,
       getPathValue,
       getTargetValue,
+      renderAmbient,
       renderApproval,
       renderFiles,
       renderMessages,
@@ -236,6 +319,7 @@
       renderTasks,
       setBusy,
       setFileHint,
+      setPanelOpen,
       setStatus,
       setTargetOptions,
     };

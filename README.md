@@ -3,39 +3,79 @@
 本项目是纯前端页面，右侧集成本地 DeepSeek Agent 对话助手。
 数据统一放在 `data/` 目录下（含 `VPP一年优化数据.csv` 与 `data/output/` 预测结果）。
 
-## 一键启动
+## Linux 服务器运行（推荐）
 
-1. 安装依赖：
+本仓库已新增 Linux 一键启动脚本：`scripts/start_linux.sh`。
 
-前置要求：
-- Windows + PowerShell
-- Python（建议 3.9+）
+### 1. 前置要求
 
-当前项目推荐直接使用现有虚拟环境：
-`predict/env/python.exe`
+- Linux（Ubuntu/CentOS/Debian 均可）
+- Python 3.9+
+- uv（Python 包与虚拟环境管理）
+- 能访问 DeepSeek 接口（若使用聊天/Agent 功能）
 
-启动器会按以下顺序查找 Python：
+建议使用 uv 管理环境：
 
-1. `predict/env/python.exe`
-2. `predict/env/Scripts/python.exe`
-3. `.venv/Scripts/python.exe`
-4. 系统 `py`
-5. 系统 `python`
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
 
-2. 双击运行 `StartFrontendBackend_AutoSim.exe`  
-会自动打开浏览器，并同时启动前端静态服务、本地 Agent（后端）以及历史仿真。
+> 说明：若缺少 `torch/scikit-learn/joblib`，`/predict12h` 会报错（LSTM 预测不可用）。
 
-它会：
-- 启动内置前后端启动流程
-- 同时启动 `scripts/realtime_data_simulator.py`
-- 默认只更新历史数据，不自动触发预测/决策
-- 当启动器退出时，自动结束仿真进程
+### 2. 配置 Key
 
-3. 停止服务：
+二选一：
 
-- 任务栏托盘会出现启动器图标
-- 右键选择 `Exit` 即可同时关闭前端服务和本地 Agent
+- 设置环境变量 `DEEPSEEK_API_KEY`
+- 或在 `llm/key.txt` 写入 key
 
+### 3. 启动（前端 + 后端 + 实时仿真）
+
+```bash
+cd /path/to/frontend
+bash scripts/start_linux.sh
+```
+
+启动脚本默认优先使用 uv（`uv run`）执行服务进程，并自动确保 `.venv` 与依赖安装。
+
+默认行为：
+
+- 前端静态服务：`0.0.0.0:5173`
+- Agent 后端：`0.0.0.0:8000`
+- 自动启动 `scripts/realtime_data_simulator.py`
+- 日志写入：`llm/frontend.log`、`llm/agent.log`、`llm/realtime_sim.log`
+
+常用参数：
+
+```bash
+bash scripts/start_linux.sh --frontend-port 5173 --backend-port 8000 --no-sim
+```
+
+- `--frontend-host` / `--frontend-port`：前端绑定地址与端口
+- `--backend-host` / `--backend-port`：后端绑定地址与端口
+- `--no-sim`：不启动实时仿真
+- `--no-uv`：禁用 uv，回退到系统 Python
+
+停止方式：
+
+- 在脚本运行终端按 `Ctrl+C`，会同时关闭前端、后端与仿真进程
+
+### 4. 远程访问说明
+
+前端已改为“自动按当前页面主机名推导后端地址”。
+
+例如你在浏览器打开：`http://10.10.10.8:5173`，页面会默认请求：`http://10.10.10.8:8000`。
+
+也支持手动覆盖后端地址：
+
+- URL 参数：`?api=http://你的后端IP:8000`
+- 或在浏览器 `localStorage` 写入 `assistant.apiRoot`
+
+## Windows 一键启动（保留）
+
+仍可使用 `StartFrontendBackend_AutoSim.exe` 方式启动（Windows）。
 启动器会自动选择可用端口（默认优先 `5173`），并把 Agent 启动日志写入 `llm/agent.log`。
 
 ## Key 配置
@@ -47,7 +87,8 @@
 项目新增了一个实时仿真脚本，可持续生成 **1 分钟粒度、30 天窗口** 的历史数据，并直接写回当前系统正在读取的 `data/虚拟电厂_24h15min_数据.csv`。
 
 - 脚本路径：`scripts/realtime_data_simulator.py`
-- 推荐解释器：`predict/env/python.exe`
+- 推荐解释器（Linux）：`uv run python`
+- 推荐解释器（Windows）：`predict/env/python.exe`
 - 默认行为：
   - 先基于当前历史数据自动生成一份种子文件 `data/output/realtime_sim_seed.csv`
   - 当前 `data/虚拟电厂_24h15min_数据.csv` 只作为**初始模板和格式参考**
@@ -57,13 +98,13 @@
   - 每次 tick 都会原子覆盖写回 `data/虚拟电厂_24h15min_数据.csv`
   - 同时刷新 `data/output/realtime_sim_status.json`
   - 默认**不自动触发**预测和决策；这两步由用户手动点击，或由页面内 Agent 自主执行
-  - 若通过 `StartFrontendBackend_AutoSim.exe` 启动，会在前后端启动时自动拉起该仿真脚本
+  - 若通过 Linux 启动脚本 `scripts/start_linux.sh` 或 Windows 启动器 `StartFrontendBackend_AutoSim.exe` 启动，会在前后端启动时自动拉起该仿真脚本
 
 ### 启动示例
 
-```powershell
-cd D:\DeskFiles\LLM_project\frontend
-.\predict\env\python.exe .\scripts\realtime_data_simulator.py
+```bash
+cd /path/to/frontend
+uv run python scripts/realtime_data_simulator.py
 ```
 
 ### 常用参数
@@ -84,7 +125,7 @@ cd D:\DeskFiles\LLM_project\frontend
 
 ## Agent（DeepSeek 本地助手）功能说明
 
-页面右侧的 **E-Agent** 是一个本地 HTTP 服务（默认 `127.0.0.1:8000`），前端通过它调用 DeepSeek 接口，并在必要时把结果写回 `data/` 目录，形成可视化/分析所需的 CSV 文件。
+页面右侧的 **E-Agent** 是一个本地 HTTP 服务（默认端口 `8000`），前端会优先使用当前页面主机名拼接该端口（也支持 `?api=` 或 `localStorage` 覆盖），并在必要时把结果写回 `data/` 目录，形成可视化/分析所需的 CSV 文件。
 
 新版本的助手不再只是聊天框，而是一个内嵌式智能操作员，右侧面板分成 3 个区域：
 
@@ -158,7 +199,9 @@ Agent 服务内置了一个“本地规则决策器”，用于基于历史数�
 
 ### 常见问题
 
-- **当前推荐环境路径**：`predict/env/python.exe`
+- **当前推荐环境（Linux）**：`uv + .venv`
+- **当前推荐环境路径（Windows）**：`predict/env/python.exe`
 - **实时仿真脚本**：`scripts/realtime_data_simulator.py`
-- **自动仿真启动器 exe**：`StartFrontendBackend_AutoSim.exe`
+- **Linux 启动脚本**：`scripts/start_linux.sh`
+- **自动仿真启动器 exe（Windows）**：`StartFrontendBackend_AutoSim.exe`
 - **查看日志**：Agent 启动日志在 `llm/agent.log`。

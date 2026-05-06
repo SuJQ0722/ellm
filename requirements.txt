@@ -1,0 +1,10 @@
+flask
+httpx
+pandas
+numpy
+torch
+scikit-learn
+joblib
+matplotlib
+transformers
+dotenv

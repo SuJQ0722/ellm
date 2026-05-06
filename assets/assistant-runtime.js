@@ -1,8 +1,8 @@
 (function initAssistantRuntime(global) {
   const TARGETS = [
-    { value: '虚拟电厂_24h15min_数据_agent.csv', label: 'data/虚拟电厂_24h15min_数据_agent.csv' },
-    { value: 'output/Load_forecast_12h_agent.csv', label: 'data/output/Load_forecast_12h_agent.csv' },
-    { value: 'output/PV_forecast_12h_agent.csv', label: 'data/output/PV_forecast_12h_agent.csv' },
+    { value: 'vpp_24h15min_data_agent.csv', label: 'System aggregated data (agent)' },
+    { value: 'output/Load_forecast_12h_agent.csv', label: 'Load forecast (agent)' },
+    { value: 'output/PV_forecast_12h_agent.csv', label: 'PV forecast (agent)' },
   ];
 
   function formatBytes(bytes) {
@@ -10,8 +10,7 @@
     if (bytes < 1024) return `${bytes} B`;
     const kb = bytes / 1024;
     if (kb < 1024) return `${kb.toFixed(1)} KB`;
-    const mb = kb / 1024;
-    return `${mb.toFixed(2)} MB`;
+    return `${(kb / 1024).toFixed(2)} MB`;
   }
 
   function buildAttachmentContext(attachments) {
@@ -25,7 +24,7 @@
     ].join('\n')).join('\n\n');
   }
 
-  function createSuggestion(id, title, body, action, severity, actionLabel) {
+  function createSuggestion(id, title, body, action, severity = 'info', actionLabel = '处理') {
     return { id, title, body, action, severity, actionLabel };
   }
 
@@ -59,12 +58,13 @@
       ui.renderSuggestions(state.suggestions);
       ui.renderTasks(state.tasks);
       ui.renderApproval(state.pendingApproval);
+      ui.renderAmbient(state.suggestions, state.status, state.tasks);
     }
 
     store.subscribe(render);
 
     function addGreeting() {
-      store.addMessage('assistant', '你好，我是项目内嵌智能助手。除了问答，我还会根据页面状态主动给建议，并能执行预测、决策和文件相关任务。', {
+      store.addMessage('assistant', '我会持续观察系统状态，自动给出风险提醒、预测建议和多目标调度建议。你只要直接说目标即可，不需要自己处理数据路径。', {
         includeInHistory: false,
       });
     }
@@ -78,7 +78,7 @@
       try {
         await tools.checkHealth();
         store.setStatus('已连接');
-      } catch (error) {
+      } catch (_error) {
         store.setStatus('未连接');
       }
       buildObserverSuggestions();
@@ -87,50 +87,84 @@
     function buildObserverSuggestions() {
       observerSuggestions.clear();
       const snapshot = getSnapshot();
+
       if (store.state.status !== '已连接') {
         observerSuggestions.set('agent-offline', createSuggestion(
           'agent-offline',
           '本地 Agent 未连接',
-          '当前无法执行规划、预测或决策。确认本地后端已启动后再执行自动化任务。',
+          '当前无法执行规划、预测或决策。确认本地后端启动后，我就可以继续自动处理。',
           null,
           'warn',
-          ''
         ));
       }
+
       if (!snapshot) {
         refreshSuggestions();
         return;
       }
+
       if (snapshot.forecast && !snapshot.forecast.ready) {
         observerSuggestions.set('forecast-missing', createSuggestion(
           'forecast-missing',
-          '预测结果缺失',
-          '页面尚未检测到 12h 预测结果，可以先自动运行预测。',
-          { tool: 'runForecast', args: {} },
+          '还没有最新预测结果',
+          '建议先补齐 12 小时预测，这样后续调度和风险判断会更稳。',
+          { tool: 'runForecast', args: { retrain: true } },
           'info',
-          '运行预测'
+          '运行预测',
         ));
       }
+
       if (snapshot.forecast && snapshot.forecast.ready && snapshot.decision && !snapshot.decision.ready) {
         observerSuggestions.set('decision-missing', createSuggestion(
           'decision-missing',
-          '可以继续生成决策',
-          '预测结果已存在，但 12h 决策文件还未生成，适合继续串联下一步。',
+          '预测已就绪，可以继续生成决策',
+          `当前可直接生成 ${snapshot.filters?.decisionObjectiveLabel || '经济优先'} 调度方案。`,
           { tool: 'runDecision', args: {} },
           'info',
-          '生成决策'
+          '生成决策',
         ));
       }
-      if (snapshot.kpis && snapshot.kpis.price && Number(snapshot.kpis.price.max) >= 1) {
+
+      if (snapshot.kpis?.price && Number(snapshot.kpis.price.max) >= 1) {
         observerSuggestions.set('price-high', createSuggestion(
           'price-high',
-          '检测到电价峰值偏高',
-          '当前筛选范围内电价峰值较高，建议查看决策结果是否已有储能套利空间。',
+          '检测到高价时段',
+          '当前筛选区间内价格峰值偏高，适合优先查看储能削峰与购电策略。',
           { tool: 'summarizeCurrentDashboard', args: {} },
-          'info',
-          '生成摘要'
+          'warn',
+          '查看摘要',
         ));
       }
+
+      if (snapshot.systemSnapshot) {
+        const actual = Number(snapshot.systemSnapshot.netLoadKw || 0);
+        const dayAhead = Number(snapshot.systemSnapshot.dayAheadNetLoadKw || 0);
+        const delta = Math.abs(actual - dayAhead);
+        if (delta >= 120) {
+          observerSuggestions.set('net-gap', createSuggestion(
+            'net-gap',
+            '实际净负荷与日前偏差较大',
+            `当前净负荷偏差约 ${delta.toFixed(1)} kW，建议重新检查预测或调度结果。`,
+            { tool: 'runForecast', args: { retrain: true } },
+            'warn',
+            '重新预测',
+          ));
+        }
+      }
+
+      if (snapshot.selectedNode?.snapshot) {
+        const nodeNet = Number(snapshot.selectedNode.snapshot.netLoadKw || 0);
+        if (nodeNet >= 120) {
+          observerSuggestions.set('node-load-high', createSuggestion(
+            'node-load-high',
+            '选中节点净负荷偏高',
+            `${snapshot.selectedNode.name} 当前净负荷较高，建议查看该节点预测对比并关注支撑电源配置。`,
+            null,
+            'info',
+          ));
+        }
+      }
+
       refreshSuggestions();
     }
 
@@ -162,12 +196,29 @@
     function shouldRequireApproval(actions) {
       if (!actions.length) return false;
       const autonomy = store.state.autonomy;
-      if (autonomy === 'suggest_only') return true;
-      if (autonomy === 'confirm_first') return true;
+      if (autonomy === 'suggest_only' || autonomy === 'confirm_first') return true;
       return actions.some((action) => {
         const tool = getToolMeta(action.tool);
         return action.requiresConfirmation || (tool && tool.requiresConfirmation);
       });
+    }
+
+    function injectActionDefaults(action) {
+      if (!action) return action;
+      if (action.tool === 'runDecision') {
+        const objective = bridge?.getDecisionObjective?.() || 'economic';
+        return {
+          ...action,
+          args: {
+            objective,
+            ...(action.args || {}),
+          },
+        };
+      }
+      return {
+        ...action,
+        args: action.args || {},
+      };
     }
 
     async function refreshAfterTool(toolName) {
@@ -189,15 +240,15 @@
       if (!actions.length) return;
       store.setBusy(true);
       const controller = createAbortController();
-      const context = {
-        messages: store.state.history.slice(),
-      };
+      const context = { messages: store.state.history.slice() };
+
       try {
         for (let index = 0; index < actions.length; index += 1) {
-          const action = actions[index];
+          const action = injectActionDefaults(actions[index]);
           const meta = getToolMeta(action.tool);
           const existingTaskId = taskIds[index];
           let task = null;
+
           if (existingTaskId) {
             task = store.updateTask(existingTaskId, {
               title: action.title || (meta ? meta.label : action.tool),
@@ -205,6 +256,7 @@
               status: 'running',
             });
           }
+
           if (!task) {
             task = store.pushTask({
               title: action.title || (meta ? meta.label : action.tool),
@@ -212,16 +264,16 @@
               status: 'running',
             });
           }
+
           try {
-            const result = await tools.executeTool(action.tool, action.args || {}, context, {
-              signal: controller.signal,
-            });
+            const result = await tools.executeTool(action.tool, action.args || {}, context, { signal: controller.signal });
             store.updateTask(task.id, {
               status: 'success',
               detail: action.successMessage || result.summary || result.filename || '执行完成。',
               result,
             });
-            if (action.tool === 'readDataFile' && result && result.text) {
+
+            if (action.tool === 'readDataFile' && result?.text) {
               store.addAttachment({
                 id: global.AssistantState.createId('attachment'),
                 name: result.name,
@@ -231,17 +283,20 @@
                 text: result.text,
                 truncated: result.truncated,
               });
-              ui.setFileHint(`已读取：${result.path}`);
+              ui.setFileHint(`已读取：${result.name}`);
             }
+
             if (action.tool === 'summarizeCurrentDashboard' && result.summary) {
               store.addMessage('assistant', result.summary, { includeInHistory: false });
             }
+
             if (action.tool === 'writeAgentFile' && result.text) {
               store.addMessage('assistant', result.text, { includeInHistory: true });
             }
+
             await refreshAfterTool(action.tool);
           } catch (error) {
-            const message = error && error.message ? error.message : String(error);
+            const message = error?.message || String(error);
             store.updateTask(task.id, {
               status: controller.signal.aborted ? 'cancelled' : 'error',
               detail: message,
@@ -258,10 +313,11 @@
     }
 
     function queueActions(actions, reasonText) {
-      if (!actions.length) return;
-      if (shouldRequireApproval(actions)) {
+      const normalized = actions.map((action) => injectActionDefaults(action));
+      if (!normalized.length) return;
+      if (shouldRequireApproval(normalized)) {
         const pendingTasks = [];
-        actions.forEach((action) => {
+        normalized.forEach((action) => {
           const meta = getToolMeta(action.tool);
           const task = store.pushTask({
             title: action.title || (meta ? meta.label : action.tool),
@@ -271,25 +327,24 @@
           pendingTasks.push(task.id);
         });
         store.setPendingApproval({
-          text: reasonText || '该任务包含需要确认的动作。是否继续执行？',
-          actions,
+          text: reasonText || '该任务包含需要确认的动作，是否继续执行？',
+          actions: normalized,
           taskIds: pendingTasks,
         });
         return;
       }
-      executeActions(actions, reasonText);
+      executeActions(normalized, reasonText);
     }
 
     async function planFromMessage(content, options2 = {}) {
       plannerSuggestions.clear();
       store.setBusy(true);
       try {
-        const snapshot = getSnapshot();
         const attachmentContext = buildAttachmentContext(store.state.attachments);
         const payload = {
           messages: store.state.history.slice(),
           user_message: content,
-          dashboard: snapshot,
+          dashboard: getSnapshot(),
           attachments: store.state.attachments.map((item) => ({
             name: item.name,
             source: item.source,
@@ -313,8 +368,7 @@
           queueActions(actions, response.plan_summary || response.reply);
         }
       } catch (error) {
-        const message = error && error.message ? error.message : String(error);
-        store.addMessage('assistant', `规划失败：${message}`, { includeInHistory: false });
+        store.addMessage('assistant', `规划失败：${error?.message || String(error)}`, { includeInHistory: false });
       } finally {
         if (!store.state.activeRun) {
           store.setBusy(false);
@@ -330,33 +384,35 @@
         const payloadMessages = store.state.history.slice();
         const lastMessage = payloadMessages[payloadMessages.length - 1];
         const pendingUser = lastMessage && lastMessage.role === 'user' ? payloadMessages.pop() : null;
+
         if (dashboardSummary) {
           payloadMessages.push({
             role: 'system',
             content: `以下是当前页面摘要，仅供回答时参考：\n${dashboardSummary}`,
           });
         }
+
         if (attachmentContext) {
           payloadMessages.push({
             role: 'system',
-            content: `以下是用户已上传或读取的文件内容，仅供回答时参考：\n${attachmentContext}`,
+            content: `以下是用户上传或读取的文件内容，仅供回答时参考：\n${attachmentContext}`,
           });
         }
+
         if (pendingUser) {
           payloadMessages.push(pendingUser);
         } else if (content) {
           payloadMessages.push({ role: 'user', content });
         }
+
         const response = await tools.chat({
           messages: payloadMessages,
           temperature: 0.7,
-          max_tokens: 512,
+          max_tokens: 4096,
         });
-        const reply = response.text || '(无返回)';
-        store.addMessage('assistant', reply, { includeInHistory: true });
+        store.addMessage('assistant', response.text || '(无返回)', { includeInHistory: true });
       } catch (error) {
-        const message = error && error.message ? error.message : String(error);
-        store.addMessage('assistant', `请求失败：${message}`, { includeInHistory: false });
+        store.addMessage('assistant', `请求失败：${error?.message || String(error)}`, { includeInHistory: false });
       } finally {
         store.setBusy(false);
       }
@@ -377,7 +433,7 @@
     async function handleLoadPath() {
       const path = ui.getPathValue();
       if (!path) {
-        ui.setFileHint('请输入 data/ 下的文件路径。', true);
+        ui.setFileHint('请输入文件名或相对路径。', true);
         return;
       }
       ui.setFileHint(`正在读取：${path}`);
@@ -392,16 +448,15 @@
           text: result.text,
           truncated: result.truncated,
         });
-        ui.setFileHint(`已读取：${result.path}`);
+        ui.setFileHint(`已读取：${result.name}`);
       } catch (error) {
-        const message = error && error.message ? error.message : String(error);
-        ui.setFileHint(`读取失败：${message}`, true);
+        ui.setFileHint(`读取失败：${error?.message || String(error)}`, true);
       }
     }
 
     async function handleUploadFiles(files) {
       if (!files.length) return;
-      ui.setFileHint('正在读取上传文件...');
+      ui.setFileHint('正在载入参考文件...');
       for (const file of files) {
         try {
           const rawText = await new Promise((resolve, reject) => {
@@ -420,8 +475,8 @@
             text: truncated.text,
             truncated: truncated.truncated,
           });
-          ui.setFileHint(`已读取：${file.name}`);
-        } catch (error) {
+          ui.setFileHint(`已载入：${file.name}`);
+        } catch (_error) {
           ui.setFileHint(`读取失败：${file.name}`, true);
         }
       }
@@ -432,26 +487,54 @@
       const prompt = ui.getInputValue();
       const target = ui.getTargetValue();
       if (!prompt) {
-        ui.setFileHint('请先输入要生成或修正的内容。', true);
+        ui.setFileHint('请先输入要写入的内容说明。', true);
         return;
       }
       if (!target) {
-        ui.setFileHint('请选择一个写入目标文件。', true);
+        ui.setFileHint('请选择一个写入目标。', true);
         return;
       }
       ui.clearInput();
       store.addMessage('user', prompt, { includeInHistory: true });
-      const action = {
+      queueActions([{
         tool: 'writeAgentFile',
         title: '写入 Agent 文件',
-        detail: `目标文件：${target}`,
-        args: {
-          targetPath: target,
-          prompt,
-        },
+        detail: '准备将生成内容写入选定补充文件。',
+        args: { targetPath: target, prompt },
         requiresConfirmation: true,
-      };
-      queueActions([action], `助手准备将结果写入 ${target}。根据当前自治边界，这一步需要确认。`);
+      }], '助手准备将结果写入选定补充文件。根据当前自治边界，这一步需要确认。');
+    }
+
+    function handleQuickAction(kind) {
+      ui.setPanelOpen(true);
+      if (kind === 'summary') {
+        queueActions([{
+          tool: 'summarizeCurrentDashboard',
+          title: '总结当前页面',
+          detail: '根据当前页面状态生成结构化摘要。',
+          args: {},
+        }], '快速生成当前页面摘要。');
+        return;
+      }
+
+      if (kind === 'forecast') {
+        queueActions([{
+          tool: 'runForecast',
+          title: '运行 12h 预测',
+          detail: '基于当前 33 节点系统聚合数据生成最新预测。',
+          args: { retrain: true },
+        }], '快速执行 12h 预测。');
+        return;
+      }
+
+      if (kind === 'decision') {
+        queueActions([{
+          tool: 'runDecision',
+          title: '生成 12h 决策',
+          detail: `基于当前预测生成 ${bridge?.getDecisionObjectiveLabel?.() || '经济优先'} 调度方案。`,
+          args: { capacity_kwh: 1600, p_max_kw: 400 },
+        }], '快速生成 12h 决策。');
+      }
     }
 
     function handleClear() {
@@ -479,13 +562,7 @@
             detail: '用户拒绝执行该动作。',
             status: 'cancelled',
           });
-          return;
         }
-        store.pushTask({
-          title: action.title || action.tool,
-          detail: '用户拒绝执行该动作。',
-          status: 'cancelled',
-        });
       });
       store.setPendingApproval(null);
       store.addMessage('assistant', '已取消待确认动作。', { includeInHistory: false });
@@ -493,7 +570,7 @@
 
     function handleCancelRun() {
       const activeRun = store.state.activeRun;
-      if (!activeRun || !activeRun.controller) return;
+      if (!activeRun?.controller) return;
       activeRun.controller.abort();
       store.addMessage('assistant', '已请求中断当前自动执行。', { includeInHistory: false });
       clearActiveRun();
@@ -501,7 +578,7 @@
 
     function handleSuggestionAction(suggestionId) {
       const suggestion = store.state.suggestions.find((item) => item.id === suggestionId);
-      if (!suggestion || !suggestion.action) return;
+      if (!suggestion?.action) return;
       queueActions([{
         tool: suggestion.action.tool,
         args: suggestion.action.args || {},
@@ -518,13 +595,15 @@
       onClear: handleClear,
       onLoadPath: handleLoadPath,
       onModeChange: (value) => store.setMode(value),
+      onQuickAction: handleQuickAction,
       onReject: handleReject,
       onRemoveAttachment: (id) => {
         store.removeAttachment(id);
-        ui.setFileHint('已更新文件列表。');
+        ui.setFileHint('已更新参考文件列表。');
       },
       onSend: handleSend,
       onSuggestionAction: handleSuggestionAction,
+      onToggleOpen: () => {},
       onUploadFiles: handleUploadFiles,
       onWriteTarget: handleWriteTarget,
     });
@@ -535,15 +614,10 @@
     loadToolManifest();
     syncDashboardState(getSnapshot());
     refreshHealth();
-    global.addEventListener('dashboard:state', (event) => {
-      syncDashboardState(event.detail || null);
-    });
+    global.addEventListener('dashboard:state', (event) => syncDashboardState(event.detail || null));
     global.setInterval(refreshHealth, 15000);
 
-    return {
-      store,
-      tools,
-    };
+    return { store, tools };
   }
 
   global.AssistantRuntime = {

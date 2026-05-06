@@ -14,7 +14,7 @@ from urllib import error, request
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_TARGET = ROOT_DIR / "data" / "虚拟电厂_24h15min_数据.csv"
+DEFAULT_TARGET = ROOT_DIR / "data" / "vpp_24h15min_data.csv"
 DEFAULT_SEED = ROOT_DIR / "data" / "output" / "realtime_sim_seed.csv"
 DEFAULT_STATUS = ROOT_DIR / "data" / "output" / "realtime_sim_status.json"
 STEP_MINUTES = 1
@@ -98,18 +98,18 @@ def create_time_axis(total_steps: int) -> List[Dict[str, float]]:
     for idx in range(total_steps):
         hour = idx * STEP_HOURS
         axis.append({
-            "时间_小时": hour,
-            "时间_时段": idx + 1,
+            "Hour": hour,
+            "Period": idx + 1,
         })
     return axis
 
 
 def _template_point(row: Dict[str, str]) -> Dict[str, float]:
     return {
-        "hour": float(row.get("时间_小时", "0") or 0),
-        "pv": float(row.get("光伏出力_kW", "0") or 0),
-        "load": float(row.get("负荷消耗_kW", "0") or 0),
-        "price": float(row.get("实时电价_元/kWh", "0") or 0),
+        "hour": float(row.get("Hour", "0") or 0),
+        "pv": float(row.get("PV_kW", "0") or 0),
+        "load": float(row.get("Load_kW", "0") or 0),
+        "price": float(row.get("Price_CNY_kWh", "0") or 0),
     }
 
 
@@ -143,7 +143,7 @@ def build_seed_profiles(seed_rows: List[Dict[str, str]]) -> Dict[int, Dict[str, 
     profiles: Dict[int, Dict[str, float]] = {}
     axis = create_time_axis(DAY_STEPS)
     for idx, point in enumerate(axis):
-        hour = float(point["时间_小时"])
+        hour = float(point["Hour"])
         profiles[idx] = {
             "pv": _interpolate(points, hour, "pv"),
             "load": _interpolate(points, hour, "load"),
@@ -199,11 +199,11 @@ def generate_rows(seed_profiles: Dict[int, Dict[str, float]], sim_step: int, end
 
         rows.append({
             "Datetime": point_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "时间_小时": format_number(absolute_minute / 60.0, 4),
-            "时间_时段": str(int(point["时间_时段"])),
-            "光伏出力_kW": format_number(pv, 2),
-            "负荷消耗_kW": format_number(load, 2),
-            "实时电价_元/kWh": format_number(price, 3),
+            "Hour": format_number(absolute_minute / 60.0, 4),
+            "Period": str(int(point["Period"])),
+            "PV_kW": format_number(pv, 2),
+            "Load_kW": format_number(load, 2),
+            "Price_CNY_kWh": format_number(price, 3),
         })
 
     return rows
@@ -224,10 +224,10 @@ def sync_backend(base_url: str, timeout_s: float) -> Dict[str, object]:
     }
     try:
         predict_payload = {
-            "history_file": "虚拟电厂_24h15min_数据.csv",
+            "history_file": "vpp_24h15min_data.csv",
             "window_hours": 24,
             "horizon_hours": 12,
-            "step_minutes": 1,
+            "step_minutes": 15,
         }
         predict_result = post_json(f"{base_url.rstrip('/')}/predict12h", predict_payload, timeout_s)
         result["predict"] = predict_result
@@ -239,12 +239,12 @@ def sync_backend(base_url: str, timeout_s: float) -> Dict[str, object]:
 
     try:
         decision_payload = {
-            "history_file": "虚拟电厂_24h15min_数据.csv",
+            "history_file": "vpp_24h15min_data.csv",
             "load_forecast": "output/Load_forecast_12h.csv",
             "pv_forecast": "output/PV_forecast_12h.csv",
             "output_file": "output/Market_decision_12h.csv",
             "horizon_hours": 12,
-            "step_minutes": 1,
+            "step_minutes": 15,
             "window_hours": 24,
             "capacity_kwh": 200,
             "p_max_kw": 100,
@@ -291,7 +291,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", default=str(DEFAULT_SEED), help="基础形态种子文件；若不存在会从 target 首次复制")
     parser.add_argument("--status", default=str(DEFAULT_STATUS), help="状态文件路径，前端会轮询它感知新数据")
     parser.add_argument("--tick-seconds", type=float, default=1.0, help="每个仿真 tick 对应的真实秒数，默认 1 秒表示前进 1 分钟")
-    parser.add_argument("--backend-base-url", default="http://127.0.0.1:8000", help="本地 Agent 后端地址")
+    parser.add_argument("--backend-base-url", default=f"http://127.0.0.1:{os.getenv('BACKEND_PORT', '8000')}", help="本地 Agent 后端地址")
     parser.add_argument("--backend-timeout", type=float, default=30.0, help="回调后端刷新预测/决策的超时时间")
     parser.add_argument("--auto-backend-sync", action="store_true", help="自动调用后端刷新预测/决策；默认关闭，交给用户按钮或 Agent 执行")
     parser.add_argument("--backend-sync-every", type=int, default=15, help="每隔多少个仿真分钟同步一次后端预测/决策，默认 15")
@@ -316,7 +316,7 @@ def main() -> int:
     ensure_seed_file(seed_path, target_path)
     seed_rows = read_csv_rows(seed_path)
     seed_profiles = build_seed_profiles(seed_rows)
-    fieldnames = ["Datetime", "时间_小时", "时间_时段", "光伏出力_kW", "负荷消耗_kW", "实时电价_元/kWh"]
+    fieldnames = ["Datetime", "Hour", "Period", "PV_kW", "Load_kW", "Price_CNY_kWh"]
 
     status = load_status(status_path)
     sim_step = int(status.get("sim_step", 0) or 0)
