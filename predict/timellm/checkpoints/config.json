@@ -6,7 +6,7 @@
   "d_model": 32,
   "d_ff": 128,
   "n_heads": 8,
-  "enc_in": 7,
+  "enc_in": 3,
   "dropout": 0.1,
   "patch_len": 16,
   "stride": 8,
@@ -15,5 +15,5 @@
   "llm_layers": 6,
   "llm_path": "",
   "prompt_domain": 0,
-  "content": "The Electricity Transformer Temperature (ETT) is a crucial indicator in the electric power long-term deployment."
+  "content": "This dataset describes a Virtual Power Plant (VPP) operating on a distribution network. It contains photovoltaic generation, aggregated load demand, and real-time electricity price sampled at 1-minute intervals over 30 days."
 }

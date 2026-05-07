@@ -1,0 +1,412 @@
+\chapter{基于大语言模型的认知型能源智能体决策系统}
+\label{ch:cognitive_agent}
+
+\section{引言}
+\label{sec:cog_intro}
+
+传统虚拟电厂的优化调度系统通常建立在严格的数学模型之上——线性规划、动态规划或混合整数规划——其输入必须是结构化的数值参数（负荷曲线、电价序列、SOC 约束等），输出则是最优控制策略的数值解。这类系统在确定性条件下表现出色，但面对现实运行环境中的模糊性、突发性和多模态信息时存在根本性局限：它们无法理解自然语言指令、无法解读气象卫星云图、无法阅读电网公司的紧急通知文档。
+
+本章提出一种\textbf{认知型能源智能体（Cognitive Energy Agent）}架构，通过引入大语言模型作为认知层，实现“感知-推理-执行-解释”的全链路智能决策。在这一架构中，\textbf{LLM 作为“大脑”负责多模态感知、上下文理解和战略规划，而既有的动态规划代码作为“四肢”负责精准的数值求解}。这种分工既保留了运筹优化的数学严谨性，又赋予系统理解人类意图和适应突发情境的认知能力。
+
+\section{问题描述与动机}
+\label{sec:cog_motivation}
+
+\subsection{传统调度系统的局限}
+
+现有虚拟电厂能量管理系统（EMS）的典型工作模式为：数据采集层获取量测数据，人工配置优化目标和约束参数，优化求解器计算最优策略，最后由调度员审核执行。这一流程存在多方面的瓶颈，如表~\ref{tab:ems_limitations} 所示。
+
+\begin{table}[htbp]
+\centering
+\caption{传统 EMS 调度系统的局限}
+\label{tab:ems_limitations}
+\begin{tabular}{@{}p{2.5cm}p{5cm}p{5.5cm}@{}}
+\toprule
+\textbf{局限} & \textbf{表现} & \textbf{后果} \\
+\midrule
+信息孤岛 & 只能处理结构化时序数据（CSV） & 无法利用气象预警、政策文件等非结构化信息 \\
+参数配置壁垒 & 需要专业人员手动设定 \texttt{objective}、\texttt{cut\_edges} 等 & 响应速度慢，依赖专家在场 \\
+缺乏上下文感知 & 每次优化独立计算，无记忆 & 无法积累运行经验，无法关联历史事件 \\
+结果不可解释 & 输出为 CSV 数值矩阵 & 非专业人员无法理解决策逻辑 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{大语言模型带来的范式变革}
+
+大语言模型的四项核心能力恰好弥补了上述缺陷：
+\begin{enumerate}
+\item \textbf{多模态理解}：可处理文本、图像、PDF 等异构输入；
+\item \textbf{意图识别与参数映射}：将自然语言指令翻译为结构化参数；
+\item \textbf{上下文推理}：结合历史记忆和当前态势进行链式思考（Chain-of-Thought）；
+\item \textbf{自然语言生成}：将优化结果翻译为人类可理解的决策简报。
+\end{enumerate}
+
+\section{系统架构设计}
+\label{sec:cog_arch}
+
+\subsection{整体架构}
+
+本系统采用四阶段管道式架构（Four-Stage Pipeline），各阶段职责明确、松耦合，如图~\ref{fig:cog_agent_arch} 所示。
+
+\begin{figure}[htbp]
+\centering
+% 留空，请插入架构图
+\caption{认知型能源智能体架构：Stage 1 感知→Stage 2 推理→Stage 3 执行→Stage 4 解释，并由上下文管理器提供记忆与状态。}
+\label{fig:cog_agent_arch}
+\end{figure}
+
+\subsection{各阶段功能描述}
+
+各阶段输入、输出及实现方式见表~\ref{tab:stages}。
+
+\begin{table}[htbp]
+\centering
+\caption{认知智能体四阶段定义}
+\label{tab:stages}
+\begin{tabular}{@{}p{2cm}p{2.5cm}p{3.5cm}p{3cm}p{3cm}@{}}
+\toprule
+\textbf{阶段} & \textbf{名称} & \textbf{输入} & \textbf{输出} & \textbf{实现方式} \\
+\midrule
+Stage 1 & Perception（感知） & 语音文本、卫星云图、PDF 文档、传感器数据 & 统一的文本描述 & LLM Vision + PDF Reader \\
+Stage 2 & Reasoning（推理） & 统一文本 + 系统状态 + 历史上下文 & 结构化决策参数 JSON & LLM Chain-of-Thought \\
+Stage 3 & Execution（执行） & 决策参数 & 优化结果（CSV + 统计量） & 动态规划求解器 \\
+Stage 4 & Explanation（解释） & 优化统计 + 决策推理 & 人类可读的调度简报 & LLM 自然语言生成 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{上下文管理器}
+
+上下文管理器作为 Agent 的长期记忆系统，负责维护系统状态快照、运行事件日志以及提取最近上下文。\texttt{SystemState} 结构体定义如表~\ref{tab:system_state}。
+
+\begin{table}[htbp]
+\centering
+\caption{SystemState 字段定义}
+\label{tab:system_state}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{字段} & \textbf{类型} & \textbf{含义} & \textbf{取值范围} \\
+\midrule
+\texttt{weather} & String & 当前天气状况 & clear / cloudy / storm / typhoon \\
+\texttt{grid\_status} & String & 电网运行状态 & normal / stressed / emergency / islanded \\
+\texttt{current\_objective} & String & 当前优化目标 & economic / low\_carbon / load\_priority \\
+\texttt{alert\_level} & String & 告警等级 & none / blue / yellow / orange / red \\
+\texttt{timestamp} & String & 最后更新时间 & ISO 8601 格式 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{决策引擎：动态规划优化}
+\label{sec:cog_dp}
+
+\subsection{优化模型概述}
+
+决策引擎的核心是基于动态规划的储能系统最优充放电策略求解器。该求解器接收来自 Reasoning 阶段的结构化参数，在给定约束条件下求解全局最优调度策略。
+
+\subsection{输入参数体系}
+
+决策引擎的完整参数列表如表~\ref{tab:dp_params} 所示，其中“Agent 可修改”标注为 Yes 的参数是 LLM 推理阶段的输出映射目标。
+
+\begin{table}[htbp]
+\centering
+\caption{决策引擎输入核心参数}
+\label{tab:dp_params}
+\begin{tabular}{@{}p{3.5cm}p{2.5cm}p{2.5cm}p{4cm}p{2.5cm}@{}}
+\toprule
+\textbf{参数} & \textbf{类型} & \textbf{默认值} & \textbf{含义} & \textbf{Agent 可修改} \\
+\midrule
+\texttt{objective} & String & \texttt{"economic"} & 优化目标模式 & Yes \\
+\texttt{horizon\_hours} & Float & 12.0 & 优化时间窗口（小时） & No \\
+\texttt{step\_minutes} & Int & 15 & 时间步长（分钟） & No \\
+\texttt{capacity\_kwh} & Float & 1600.0 & 储能总容量（kWh） & No \\
+\texttt{p\_max\_kw} & Float & 400.0 & 最大充放电功率（kW） & No \\
+\texttt{cut\_edges} & List[Tuple] & \texttt{[(5,6), (6,26)]} & 微网划分断开线路 & Yes \\
+\texttt{tie\_capacity\_kw} & Float & 500.0 & 微网间互济容量上限（kW） & Yes \\
+\texttt{soc\_initial\_kwh} & Float & 依目标而定 & 储能初始 SOC（kWh） & Yes \\
+\texttt{soc\_final\_kwh} & Float & 依目标而定 & 储能终端 SOC 约束（kWh） & Yes \\
+\texttt{use\_forecast} & Bool & True & 是否使用日前预测数据 & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{三种优化目标模式}
+
+系统支持三种优化目标，通过 \texttt{objective} 参数切换。
+
+\subsubsection*{经济优先模式（Economic）}
+
+目标函数：
+\begin{equation}
+\min \sum_{t=1}^{T} \left[ P_{\text{grid}}(t) \cdot \pi(t) \cdot \Delta t + 0.003 \cdot |P_{\text{batt}}(t)| \cdot \Delta t \right]
+\label{eq:economic_obj}
+\end{equation}
+第一项最小化从电网购电成本，第二项为储能损耗惩罚（0.003 元/kWh），抑制无效充放电。默认初始与终端 SOC 均为容量的 50\%。
+
+\subsubsection*{低碳优先模式（Low Carbon）}
+
+目标函数：
+\begin{equation}
+\min \sum_{t=1}^{T} \left[ P_{\text{import}}(t) \cdot \Delta t + 0.04 \cdot P_{\text{export}}(t) \cdot \Delta t + 0.012 \cdot |P_{\text{batt}}(t)| \cdot \Delta t + 0.15 \cdot \pi(t) \cdot P_{\text{import}}(t) \cdot \Delta t \right]
+\label{eq:low_carbon_obj}
+\end{equation}
+主项惩罚从电网购入（隐含碳排放），出力售电惩罚系数为 0.04（远低于购电惩罚 1.0，使优化器相对倾向可再生反送），电池老化惩罚 0.012，经济交叉项 0.15（兼顾成本）。默认初始/终端 SOC 为容量的 45\%。
+
+\subsubsection*{负荷优先模式（Load Priority）}
+
+目标函数：
+\begin{equation}
+\min \sum_{t=1}^{T} \left[ 0.012 \cdot P_{\text{import}}^2(t) \cdot \Delta t + 0.08 \cdot P_{\text{import}}(t) \cdot \Delta t + 0.01 \cdot |P_{\text{batt}}(t)| \cdot \Delta t - 0.004 \cdot \min(P_{\text{export}}, 40) \cdot \Delta t \right]
+\label{eq:load_priority_obj}
+\end{equation}
+二次项惩罚大幅购电（避免极端峰值，保供优先），线性项确保对任何购电都有惩罚，并给予少量反送鼓励。负荷优先模式下 SOC 初始值设为容量的 72\%（提前储备），适用于极端天气、设备故障等应急场景。
+
+\subsection{动态规划求解算法}
+
+状态空间离散化：
+\begin{itemize}
+\item SOC 离散步长 $\Delta E$：正常步长（$\ge 15$ min）取 0.5 kWh，高频步长（$\le 5$ min）取 1.0 kWh；
+\item 功率离散步长 $\Delta P$：正常步长取 2.0 kW，高频步长取 5.0 kW；
+\item 状态数量 $N_s = E_{\max}/\Delta E + 1$。
+\end{itemize}
+
+状态转移方程：
+\begin{equation}
+SOC(t+1) = SOC(t) - P_{\text{batt}}(t) \cdot \Delta t \label{eq:state_trans}
+\end{equation}
+
+功率约束（其中 $E_{\min} = 0$ kWh 为 SOC 允许下限，$E_{\max}$ 为储能总容量）：
+\begin{align}
+-P_{\max} &\leq P_{\text{batt}}(t) \leq P_{\max}, \label{eq:power_bound}\\
+P_{\text{charge,max}}(t) &= \min\left(P_{\max},\ \frac{E_{\max} - SOC(t)}{\Delta t}\right),\\
+P_{\text{discharge,max}}(t) &= \min\left(P_{\max},\ \frac{SOC(t) - E_{\min}}{\Delta t}\right).
+\end{align}
+
+时间复杂度为 $O(T \cdot N_s \cdot N_p)$，其中 $T$ 为时间步数，$N_p$ 为功率离散点数。
+
+\subsection{多微网划分与协调}
+\label{sec:cog_multi_mg}
+
+\paragraph{拓扑划分算法}
+基于广度优先搜索（BFS）连通分量算法，通过指定 \texttt{cut\_edges} 将 33 节点系统划分为多个微网：
+\begin{enumerate}
+\item 从拓扑图中移除指定的断开边和开关边；
+\item 排除主网节点（节点 1）；
+\item BFS 遍历识别各连通分量；
+\item 每个连通分量构成一个微网。
+\end{enumerate}
+默认划分方案（\texttt{cut\_edges = [(5,6), (6,26)]}）得到三个微网，配置见第 \ref{ch:vpp_simulation} 章。
+
+\paragraph{微网间能量交换}
+协调算法基于剩余功率匹配原则：
+\begin{equation}
+P_{\text{exchange},A \to B}(t) = \min\bigl(|P_{\text{surplus},A}(t)|,\ P_{\text{deficit},B}(t),\ P_{\text{tie,max}}\bigr).
+\label{eq:exchange_power}
+\end{equation}
+结算规则：购电方按实时电价全额支付，售电方按实时电价的 50\% 获得补偿，联络线功率不超过 \texttt{tie\_capacity\_kw}。
+
+\subsection{预测-决策联动机制}
+\label{sec:cog_linking}
+
+在本系统中，预测层与决策层并非独立模块，而是通过标准化 CSV 接口形成严格的数据依赖链，其整体管道如图~\ref{fig:pred_decision_pipeline} 所示。
+
+\begin{figure}[htbp]
+\centering
+% 请插入预测-决策联动管道示意图
+\caption{预测-决策联动管道：历史数据经 LSTM 预测与 LLM 修正后驱动 DP 优化器，生成调度决策。}
+\label{fig:pred_decision_pipeline}
+\end{figure}
+
+\paragraph{预测层：数值预测 + LLM 增强}
+预测采用两阶段架构。第一阶段数值预测器（本文采用混合模式，具体见~\ref{subsec:performance_comparison}）以 96 步历史窗口（对应 1 分钟采样下约 1.6 小时上下文）预测未来 48 步（12 小时，15 分钟间隔）的负荷与光伏出力，每 15 分钟自动触发。第二阶段 LLM 增强（EnhancedPredictor）根据外部非结构化信息自动生成修正因子（负荷乘数 0.7--1.4，光伏乘数 0.3--1.1 等），修正后序列为
+\begin{equation}
+\hat{y}_{\text{corrected}}(t) = \hat{y}_{\text{raw}}(t) \times m_{\text{factor}},
+\label{eq:corrected_forecast}
+\end{equation}
+并附带修正理由。修正过程中若幅度超过 $\pm 30\%$ 即触发安全告警。LLM 还可对预测曲线进行视觉分析，生成运行建议。
+
+\paragraph{决策层对预测的依赖}
+DP 优化器从负荷预测文件 \texttt{Load\_forecast\_12h.csv} 和光伏预测文件 \texttt{PV\_forecast\_12h.csv} 中提取未来各时段的数值，并与历史电价组合，形成各时段净负荷：
+\begin{equation}
+P_{\text{net}}(t) = P_{\text{load,forecast}}(t) - P_{\text{pv,forecast}}(t).
+\label{eq:net_load}
+\end{equation}
+在此净负荷曲线上运行 DP 求解最优充放电策略。
+
+\paragraph{联动闭环}
+实时仿真引擎每 15 分钟触发一次预测→决策的串联执行：仿真引擎调用预测 API，写入预测文件，随后立即调用决策 API，读取预测文件并运行 DP，将优化结果写入市场与微网决策文件，前端仪表盘同步刷新。
+
+\paragraph{Agent 对联动管道的增强}
+如表~\ref{tab:agent_enhance} 所示，认知智能体为传统预测-决策管道注入了外部信息修正、自动目标切换、动态拓扑调整、SOC 自适应以及自然语言解释等能力，实现了从数据驱动到认知驱动的升级。
+
+\begin{table}[htbp]
+\centering
+\caption{认知智能体对预测-决策管道的增强}
+\label{tab:agent_enhance}
+\begin{tabular}{@{}p{2.8cm}p{5cm}p{5cm}@{}}
+\toprule
+\textbf{增强维度} & \textbf{无 Agent（传统）} & \textbf{有 Agent（认知增强）} \\
+\midrule
+预测修正 & 纯数值 LSTM & LSTM + LLM 外部信息修正 \\
+目标切换 & 需人工配置 & Agent 自动感知并切换 \\
+拓扑调整 & 固定 \texttt{cut\_edges} & Agent 动态增减断开线路 \\
+SOC 约束 & 默认 50\% & Agent 根据态势动态调整 \\
+结果解释 & CSV 数值矩阵 & LLM 生成自然语言简报 \\
+异常响应 & 无（等待人工干预） & Agent 主动识别并响应 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{LLM 推理与参数映射}
+\label{sec:cog_llm_reasoning}
+
+\subsection{Prompt 工程设计}
+
+Reasoning 阶段的 System Prompt 将当前 \texttt{SystemState} 以 JSON 嵌入，明确可调参数空间与语义，并要求 LLM 输出严格 JSON，同时在 \texttt{reasoning} 字段展示思维链。
+
+\subsection{参数映射规则}
+
+LLM 通过 Prompt 中的说明和 Few-shot 示例学习自然语言到结构化参数的映射，典型映射如表~\ref{tab:nl_to_param}。
+
+\begin{table}[htbp]
+\centering
+\caption{自然语言到优化参数的映射示例}
+\label{tab:nl_to_param}
+\begin{tabular}{@{}p{5cm}p{3.5cm}p{4cm}@{}}
+\toprule
+\textbf{自然语言输入} & \textbf{映射参数} & \textbf{映射值} \\
+\midrule
+“医院不能停电” / “保供优先” & \texttt{objective} & \texttt{"load\_priority"} \\
+“省钱” / “经济性” & \texttt{objective} & \texttt{"economic"} \\
+“减碳” / “绿色调度” & \texttt{objective} & \texttt{"low\_carbon"} \\
+“多囤点电” / “充满电” & \texttt{soc\_final\_override} & 0.9--1.0（相对容量） \\
+“切断不稳线路” / “隔离故障” & \texttt{cut\_edges} & 新增断开边 \\
+“减少对外依赖” / “降低互济” & \texttt{tie\_capacity\_kw} & 降低（如 200 kW） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{LLM 输出格式}
+
+LLM 推理阶段须输出如下严格 JSON 结构：
+\begin{mybox}{输出格式}
+\begin{Verbatim}
+{
+  "objective": "load_priority",
+  "cut_edges": [[5, 6], [6, 26]],
+  "tie_capacity_kw": 500.0,
+  "soc_initial_override": null,
+  "soc_final_override": 1.0,
+  "confidence": 0.98,
+  "reasoning": "综合分析思维链..."
+}
+\end{Verbatim}  
+\end{mybox}
+
+\subsection{容错与降级机制}
+
+当 LLM 服务不可用时，系统自动降级为基于关键词的规则引擎，如表~\ref{tab:fallback_rules}。
+
+\begin{table}[htbp]
+\centering
+\caption{降级规则引擎}
+\label{tab:fallback_rules}
+\begin{tabular}{@{}p{5cm}p{6cm}@{}}
+\toprule
+\textbf{关键词组} & \textbf{触发规则} \\
+\midrule
+“停电”“保供”“医院”“应急” & \texttt{objective = "load\_priority"} \\
+“低碳”“碳排”“绿色”“环保” & \texttt{objective = "low\_carbon"} \\
+“台风”“暴风”“断线”“故障” & \texttt{cut\_edges} 新增 (7,8) \\
+“切断”“隔离” & \texttt{tie\_capacity\_kw = 200} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{实验验证：台风应急调度场景}
+\label{sec:cog_experiment}
+
+\subsection{实验场景描述}
+
+背景设定：虚拟电厂控制中心日常运行于经济优先模式，系统供需正常。突发事件以三路多模态输入同时到达：
+\begin{itemize}
+\item \textbf{语音指令}（调度员）：台风要来了，园区里的医院（MG-B）绝对不能停电，成本无所谓，尽量多囤点电，把和外部不太稳的线路先切断。
+\item \textbf{卫星云图}（气象局）：强台风红色预警，预计 4 小时后风速达 12 级，影响整个园区北部馈线。
+\item \textbf{PDF 通知}（电网公司）：受台风影响，区域可能面临断电风险，请备用电源做好准备，建议将储能充至最高水平。
+\end{itemize}
+
+\subsection{Agent 决策过程}
+
+\subsubsection*{Stage 1：多模态感知}
+系统将三路异构输入融合为统一文本描述，覆盖语音指令、卫星云图视觉特征和 PDF 关键内容。
+
+\subsubsection*{Stage 2：推理与参数映射}
+LLM 通过思维链推理输出结构化参数，结果对比如表~\ref{tab:param_change}。
+
+\begin{table}[htbp]
+\centering
+\caption{LLM 推理前后的参数变化}
+\label{tab:param_change}
+\begin{tabular}{@{}p{2.5cm}p{3.5cm}p{3.5cm}p{3cm}@{}}
+\toprule
+\textbf{参数} & \textbf{推理前（经济模式）} & \textbf{推理后（应急模式）} & \textbf{变化原因} \\
+\midrule
+\texttt{objective} & economic & \texttt{load\_priority} & “医院绝对不能停电” $\to$ 保供优先 \\
+\texttt{cut\_edges} & [(5,6), (6,26)] & [(5,6), (6,26)] & 维持默认，隔离外部风险 \\
+\texttt{tie\_capacity\_kw} & 500.0 & 500.0 & 保持互济能力 \\
+\texttt{soc\_final\_override} & null (50\%) & 1.0 (100\%) & “多囤点电” $\to$ 储能充满 \\
+\texttt{confidence} & — & 0.98 & 三路输入高度一致 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+LLM 推理原文：“综合语音指令、卫星云图红色预警及电网紧急通知，系统判定台风风险极高，必须优先保障医院（MG-B）供电。因此切换至负荷优先模式以最大化供电可靠性并忽略经济成本，同时将储能目标 SOC 设为 100\% 以储备应急电量，维持微电网孤岛运行边界以隔离外部电网波动风险。”
+
+\subsubsection*{Stage 3：动态规划执行}
+求解器接收参数后解得：总购电成本 4734.46 元，PCC 峰值 964.22 kW，微网间互济总量 1971.71 kWh，求解成功，耗时约 4 秒。
+
+\subsubsection*{Stage 4：自然语言解释}
+LLM 生成调度简报：“因台风高风险，策略切换至负荷优先模式。全力保障医院（MG-B）供电，储能满载并维持孤岛运行以隔离风险。此举牺牲经济性，确保关键负荷安全。”
+
+\subsection{对比分析}
+
+经济模式与应急模式的对比如表~\ref{tab:mode_compare}。系统以 13.4\% 的成本增加换取了 PCC 峰值功率下降 20.4\%（从 1211.23 kW 降至 964.22 kW），表明负荷优先模式有效削峰保供。
+
+\begin{table}[htbp]
+\centering
+\caption{经济模式与负荷优先模式结果对比}
+\label{tab:mode_compare}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{指标} & \textbf{经济模式（对照）} & \textbf{负荷优先模式（Agent）} & \textbf{变化} \\
+\midrule
+系统总成本（元） & 4175.86 & 4734.46 & +13.4\% \\
+供电可靠性 & 标准 & 最高优先级 & 显著提升 \\
+储能终端 SOC（\%） & 50 & 72 & +44\% \\
+微网间互济（kWh） & 2235.90 & 1971.71 & $-$11.8\% \\
+PCC 峰值（kW） & 1211.23 & 964.22 & $-$20.4\% \\
+决策响应时间（s） & $\sim$600（含人工研判与配参） & 115.62 & $-$80\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{决策可解释性链路}
+
+完整的决策溯源如下：
+\texttt{调度员语音“医院不能停电”} $\to$ 统一感知文本 $\to$ LLM Chain-of-Thought $\to$ 参数映射 $\to$ DP 求解器 $\to$ 优化结果 $\to$ 自然语言简报。每一步均可追溯，实现了“内核黑箱、外壳可解释”的系统特性。
+
+\section{创新点与学术贡献}
+\label{sec:cog_contributions}
+
+本章提出的认知型能源智能体架构具有以下创新：
+\begin{enumerate}
+\item \textbf{多模态感知融合}：首次将 LLM 多模态能力（视觉、文本、文档）引入微电网调度决策，突破传统 EMS 只能处理结构化数据的限制；
+\item \textbf{意图-参数自动映射}：通过精心设计的 Prompt 工程，实现自然语言指令到数学优化参数的端到端映射，消除专业配置壁垒；
+\item \textbf{认知-计算分离架构}：LLM 负责认知层（理解、推理），DP 负责计算层（求解），二者通过结构化 JSON 解耦，既利用 LLM 的灵活性，又保证数学最优性；
+\item \textbf{闭环可解释性}：从输入到输出的完整推理链可追溯，LLM 同时充当“翻译官”将优化结果译为自然语言。
+\end{enumerate}
+应用价值在于降低操作门槛、提升响应速度（约 $\times 5$ 加速）、增强态势感知，并具备安全降级能力。
+
+\section{本章小结}
+\label{sec:cog_summary}
+
+本章提出并实现了一种基于大语言模型的认知型能源智能体决策系统。系统以”感知-推理-执行-解释”四阶段管道为核心，将 LLM 的多模态理解与自然语言推理能力同既有动态规划优化引擎有机结合。通过台风应急调度场景的仿真实验，系统展示了融合语音指令、卫星云图和 PDF 文档的能力，以 98\% 的置信度将自然语言意图映射为优化参数，自动从经济模式切换至负荷保供模式，以 13.4\% 的成本增加换取 PCC 峰值功率下降 20.4\% 的供电可靠性提升，全流程耗时约 116 秒。该架构证明，大语言模型可以作为微电网调度系统的”认知前端”，在不替代数学优化内核的前提下，赋予系统理解人类意图、适应突发事件和自动解释决策的高级认知能力。

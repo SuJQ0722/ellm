@@ -344,6 +344,10 @@ def generate_comparison_charts(df: pd.DataFrame):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    plt.rcParams['font.family'] = 'Times New Roman'
+    plt.rcParams['mathtext.fontset'] = 'stix'
+    plt.rcParams['axes.unicode_minus'] = False
+
     series_load = df["Load_kW"].astype(float).values
     series_pv = df["PV_kW"].astype(float).values
 
@@ -400,7 +404,7 @@ def generate_comparison_charts(df: pd.DataFrame):
     out_path = OUTPUT_DIR / "ch3_vlm_multi_scenario_comparison.png"
     fig.savefig(str(out_path), dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"\n  图表已保存: {out_path}")
+    print(f"\n  Chart saved: {out_path}")
 
     # === Chart 2: Summary bar chart ===
     fig2, axes2 = plt.subplots(1, 2, figsize=(14, 5))
@@ -425,12 +429,12 @@ def generate_comparison_charts(df: pd.DataFrame):
             enhanced_maes.append(results["vlm_full"]["MAE"])
 
         x_pos = np.arange(len(scenario_names))
-        width = 0.35
+        width = 0.28
 
         bars1 = ax.bar(x_pos - width/2, baseline_maes, width, label='Baseline',
-                       color='#ff6b6b', alpha=0.8)
+                       color='#ff6b6b', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
         bars2 = ax.bar(x_pos + width/2, enhanced_maes, width, label='VLM-Enhanced',
-                       color='#51cf66', alpha=0.8)
+                       color='#51cf66', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
 
         ax.set_title(f"{target} MAE Comparison", fontsize=11)
         ax.set_ylabel("MAE (kW)")
@@ -451,7 +455,7 @@ def generate_comparison_charts(df: pd.DataFrame):
     out_path2 = OUTPUT_DIR / "ch3_vlm_mae_bar_comparison.png"
     fig2.savefig(str(out_path2), dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"  图表已保存: {out_path2}")
+    print(f"  Chart saved: {out_path2}")
 
     # === Chart 3: Ablation bar chart ===
     fig3, ax3 = plt.subplots(figsize=(10, 5))
@@ -467,7 +471,8 @@ def generate_comparison_charts(df: pd.DataFrame):
     maes = [results[m]["MAE"] for m in methods]
     colors = ['#ff6b6b', '#feca57', '#48dbfb', '#a29bfe', '#51cf66']
 
-    bars = ax3.bar(range(len(methods)), maes, color=colors, alpha=0.85, edgecolor='gray', linewidth=0.5)
+    bars = ax3.bar(range(len(methods)), maes, color=colors, alpha=0.85,
+                   edgecolor='#d0d0d0', linewidth=0.8, width=0.55)
     ax3.set_xticks(range(len(methods)))
     ax3.set_xticklabels(labels, fontsize=9)
     ax3.set_ylabel("MAE (kW)")
@@ -484,7 +489,7 @@ def generate_comparison_charts(df: pd.DataFrame):
     out_path3 = OUTPUT_DIR / "ch3_ablation_bar.png"
     fig3.savefig(str(out_path3), dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"  图表已保存: {out_path3}")
+    print(f"  Chart saved: {out_path3}")
 
 
 # =============================================================================
@@ -517,5 +522,5 @@ if __name__ == "__main__":
     }
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(json_safe, f, indent=2, ensure_ascii=False)
-    print(f"\n  结果已保存: {output_path}")
+    print(f"\n  Results saved: {output_path}")
     print("\n  Done.")

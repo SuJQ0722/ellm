@@ -1,9 +1,11 @@
 """
 Web Fetch Tool — fetch a URL and extract readable content.
 
-Returns cleaned text suitable for LLM context injection.
+Default: Jina Reader API (r.jina.ai) for clean markdown extraction.
+Fallback: raw httpx + HTML parsing when Jina is unavailable.
 """
 
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -13,6 +15,12 @@ from typing import Optional
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(_PROJECT_ROOT) / ".env")
+except ImportError:
+    pass
 
 
 @dataclass
@@ -54,15 +62,34 @@ def _extract_text_from_html(html: str) -> tuple:
     return title, content
 
 
-def fetch_url(url: str, max_chars: int = 8000, timeout_s: float = 15.0) -> FetchResult:
-    """
-    Fetch a URL and return extracted text content.
+def _fetch_via_jina(url: str, max_chars: int = 8000, timeout_s: float = 15.0) -> FetchResult:
+    """Fetch via Jina Reader API — returns clean markdown."""
+    import httpx
 
-    Args:
-        url: The URL to fetch
-        max_chars: Maximum characters to return (truncates if longer)
-        timeout_s: HTTP timeout in seconds
-    """
+    api_key = os.getenv("JINA_API_KEY", "")
+    jina_url = f"https://r.jina.ai/{url}"
+    headers = {"Accept": "text/markdown"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        resp = httpx.get(jina_url, headers=headers, timeout=timeout_s, follow_redirects=True)
+        resp.raise_for_status()
+    except Exception as e:
+        return FetchResult(ok=False, url=url, error=f"Jina fetch failed: {e}")
+
+    content = resp.text
+    title_match = re.match(r"^#\s+(.+)", content)
+    title = title_match.group(1).strip() if title_match else url.split("/")[-1]
+
+    if len(content) > max_chars:
+        content = content[:max_chars] + f"\n\n[Truncated: original {len(resp.text)} chars]"
+
+    return FetchResult(ok=True, url=url, title=title, content=content, content_length=len(content))
+
+
+def _fetch_via_httpx(url: str, max_chars: int = 8000, timeout_s: float = 15.0) -> FetchResult:
+    """Fetch via raw httpx + HTML parsing (fallback)."""
     import httpx
 
     if not url.startswith(("http://", "https://")):
@@ -93,15 +120,28 @@ def fetch_url(url: str, max_chars: int = 8000, timeout_s: float = 15.0) -> Fetch
         return FetchResult(ok=False, url=url, error=f"Unsupported content-type: {content_type}")
 
     if len(content) > max_chars:
-        content = content[:max_chars] + f"\n\n[截断: 原文共 {len(resp.text)} 字符]"
+        content = content[:max_chars] + f"\n\n[Truncated: original {len(resp.text)} chars]"
 
-    return FetchResult(
-        ok=True,
-        url=url,
-        title=title,
-        content=content,
-        content_length=len(content),
-    )
+    return FetchResult(ok=True, url=url, title=title, content=content, content_length=len(content))
+
+
+def fetch_url(url: str, max_chars: int = 8000, timeout_s: float = 15.0, engine: str = "jina") -> FetchResult:
+    """
+    Fetch a URL and return extracted text content.
+
+    Default engine: jina (Jina Reader API, returns clean markdown).
+    Fallback: httpx (raw HTML parsing).
+    """
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    if engine == "jina":
+        result = _fetch_via_jina(url, max_chars, timeout_s)
+        if not result.ok:
+            return _fetch_via_httpx(url, max_chars, timeout_s)
+        return result
+    else:
+        return _fetch_via_httpx(url, max_chars, timeout_s)
 
 
 if __name__ == "__main__":

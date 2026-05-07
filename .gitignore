@@ -4,6 +4,7 @@ llm/key.txt
 .env
 *.log
 *.pth
+predict/timellm/checkpoints/llama-7b
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

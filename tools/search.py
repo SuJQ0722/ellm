@@ -104,20 +104,22 @@ def search_serper(query: str, max_results: int = 5) -> SearchResponse:
     return SearchResponse(ok=True, query=query, engine="serper", results=results)
 
 
-def search(query: str, engine: str = "auto", max_results: int = 5) -> SearchResponse:
+def search(query: str, engine: str = "serper", max_results: int = 5) -> SearchResponse:
     """
     Unified search interface.
 
-    engine: "duckduckgo", "serper", or "auto" (tries serper if key available, else duckduckgo)
+    Default engine: serper (Google Search via Serper.dev).
+    Fallback: duckduckgo (free, no API key).
     """
-    if engine == "auto":
-        if os.getenv("SERPER_API_KEY"):
-            return search_serper(query, max_results)
+    if engine == "serper":
+        result = search_serper(query, max_results)
+        if not result.ok and "not set" in result.error:
+            return search_duckduckgo(query, max_results)
+        return result
+    elif engine == "duckduckgo":
         return search_duckduckgo(query, max_results)
-    elif engine == "serper":
-        return search_serper(query, max_results)
     else:
-        return search_duckduckgo(query, max_results)
+        return search_serper(query, max_results)
 
 
 if __name__ == "__main__":

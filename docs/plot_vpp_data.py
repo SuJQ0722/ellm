@@ -17,8 +17,8 @@ OUTPUT_PDF = ROOT / "docs" / "vpp_data_visualization.pdf"
 
 plt.rcParams.update({
     "font.family": "serif",
-    "font.serif": ["STIXGeneral"],
-    "font.sans-serif": ["STIXGeneral"],
+    "font.serif": ["Times New Roman"],
+    "font.sans-serif": ["Times New Roman"],
     "mathtext.fontset": "stix",
     "font.size": 9,
     "axes.titlesize": 11,

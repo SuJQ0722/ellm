@@ -1,0 +1,410 @@
+\chapter{虚拟电厂仿真系统的构建与实现}
+\label{ch:vpp_simulation}
+
+\section{引言}
+\label{sec:vpp_intro}
+
+绪论中已指出，高精度预测与闭环调控离不开可信、动态的仿真数据支持。本章作为全文实验数据的基础来源，完整构建了一个面向多微电网协同负荷管理的虚拟电厂仿真系统。虚拟电厂（Virtual Power Plant, VPP）通过先进信息通信技术将地理位置分散的分布式能源资源（Distributed Energy Resources, DER）聚合协调，通过先进信息通信技术与智能控制实现协同调度的新型电力系统运营范式。与传统集中式电厂不同，VPP 将光伏、风电、储能、可控负荷乃至电动汽车充电设施等异构资源统一纳管，使其对外呈现为一个可预测、可调度的整体单元，参与电力市场交易与电网辅助服务。VPP 的运行高度依赖数据驱动的预测与决策，而高质量、动态更新的仿真数据是算法研发与验证的基础。
+
+本章从底层物理拓扑建模出发，完整阐述项目所构建的虚拟电厂仿真系统。内容涵盖基于 IEEE 33 节点配电测试系统的网络拓扑建模、多类型分布式能源资源的参数化配置、时序运行数据的生成机制、实时仿真引擎的设计与实现、多微网划分与协调优化算法，以及预测-决策一体化闭环与数据飞轮的工程价值。系统采用纯 Python 实现，不依赖商业仿真软件，为后续各章的预测模型训练与调控策略验证提供了灵活的仿真测试环境。
+
+\section{配电网络拓扑建模}
+\label{sec:vpp_topology}
+
+\subsection{IEEE 33 节点测试系统概述}
+
+本项目虚拟电厂仿真基于经典的 IEEE 33 节点辐射状配电测试系统构建。该系统由 Baran 和 Wu 于 1989 年提出，是配电网络分析领域最广泛使用的标准平台之一。其基本特征为：辐射状拓扑、单电源供电，包含 33 个节点、35 条支路（其中 32 条常闭支路与 3 条常开联络开关），额定电压 12.66 kV。正常运行时系统呈辐射状，通过操作联络开关可实现网络重构。
+
+\subsection{拓扑数据结构}
+
+在保持原始拓扑连接关系的基础上，本项目为每个节点赋予功能属性，并以 JSON 格式存储于 \texttt{33bus\_topology\_dataset.json} 中。系统拓扑采用节点-支路（Node-Edge）图结构描述。
+
+\textbf{节点数据模型}
+
+每个节点包含以下核心字段：
+
+\begin{table}[htbp]
+\centering
+\caption{节点数据属性定义}
+\label{tab:node_schema}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{属性字段} & \textbf{数据类型} & \textbf{含义} \\
+\midrule
+\texttt{id} & Integer & 节点编号（1--33） \\
+\texttt{name} & String & 节点名称 \\
+\texttt{electricType} & String & 电气类型（平衡节点/PQ 节点/PV 节点） \\
+\texttt{nodeType} & String & 功能类型（负荷/发电/储能） \\
+\texttt{peakLoadKw} & Float & 峰值有功负荷（kW） \\
+\texttt{peakReactiveLoadKvar} & Float & 峰值无功负荷（kvar） \\
+\texttt{peakGenerationKw} & Float & 峰值有功发电（kW） \\
+\texttt{storageCapacityKWh} & Float & 储能容量（kWh） \\
+\texttt{storageRatedPowerKw} & Float & 储能额定功率（kW） \\
+\texttt{x}, \texttt{y} & Float & 布局坐标（归一化） \\
+\texttt{series} & Object & 24 小时 96 点运行数据 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{支路数据模型}
+
+每条支路记录以下电气参数：
+
+\begin{table}[htbp]
+\centering
+\caption{支路数据属性定义}
+\label{tab:edge_schema}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{属性字段} & \textbf{数据类型} & \textbf{含义} \\
+\midrule
+\texttt{id} & Integer & 支路编号（1--35） \\
+\texttt{source} & Integer & 起点节点编号 \\
+\texttt{target} & Integer & 终点节点编号 \\
+\texttt{resistance} & Float & 电阻 $R$（$\Omega$） \\
+\texttt{reactance} & Float & 电抗 $X$（$\Omega$） \\
+\texttt{currentLimitA} & Float & 电流上限（A） \\
+\texttt{isSwitch} & Boolean & 是否为联络开关 \\
+\texttt{status} & Integer & 开关状态（1=闭合，0=断开） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{网络拓扑结构}
+
+以节点 1（主网平衡节点）为根，系统形成一条主干与三条分支馈线的辐射状结构：
+
+\begin{itemize}
+\item \textbf{主馈线}：1--2--3--4--5--6--7--8--9--10--11--12--13--14--15--16--17--18
+\item \textbf{分支馈线 2}：2--19--20--21--22
+\item \textbf{分支馈线 3}：3--23--24--25
+\item \textbf{分支馈线 4}：6--26--27--28--29--30--31--32--33
+\end{itemize}
+
+三组常开联络开关（正常运行时断开）分别为：开关 33（节点 22 $\leftrightarrow$ 12，$R=0.0922\,\Omega$, $X=0.0477\,\Omega$），开关 34（节点 25 $\leftrightarrow$ 29，$R=0.4930\,\Omega$, $X=0.2511\,\Omega$），开关 35（节点 9 $\leftrightarrow$ 15，$R=0.3660\,\Omega$, $X=0.1864\,\Omega$）。各支路电阻范围为 $0.0922 \sim 1.7114\,\Omega$，电抗范围为 $0.0477 \sim 1.7210\,\Omega$，电流限值统一为 500 A。
+
+\section{分布式能源资源配置}
+\label{sec:vpp_der}
+
+\subsection{系统资源总览}
+
+基于 IEEE 33 节点网络，本项目配置了多类型分布式能源资源，如表~\ref{tab:der_summary} 所示。
+
+\begin{table}[htbp]
+\centering
+\caption{虚拟电厂系统资源总览}
+\label{tab:der_summary}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{资源类型} & \textbf{节点数} & \textbf{涉及节点} & \textbf{总装机/容量} \\
+\midrule
+主网平衡电源 & 1 & 1 & 无穷大系统 \\
+分布式光伏 & 1 & 21 & 465.10 kW \\
+风力发电 & 2 & 15, 27 & 625.36 kW \\
+柴油发电机 & 2 & 23, 24 & 462.60 kW \\
+热电联产 (CHP) & 1 & 30 & 392.03 kW \\
+储能系统 & 2 & 16, 29 & 1600 kWh / 400 kW \\
+居民负荷 & 13 & 2,3,4,8,9,11,12,17,18,19,20,28,32,33 & — \\
+商业负荷 & 5 & 6,10,14,22,26 & — \\
+工业负荷 & 4 & 7,13,25,31 & — \\
+电动汽车充电 & 1 & 5 & 峰值 199.68 kW \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{分布式发电与储能单元}
+
+\textbf{光伏系统（节点 21）}安装于分支馈线 2 末端，峰值功率 465.10 kW，为 PV 节点。日出力呈钟形曲线，受辐照度与温度影响，夜间出力为零。
+
+\textbf{风电系统（节点 15、27）}分别位于主馈线中部与分支馈线 4，总装机 625.36 kW，为 PV 节点，出力具有较强随机性与波动性。
+
+\textbf{柴油发电机（节点 23、24）}与\textbf{CHP（节点 30）}均为可控电源，分别提供 462.60 kW 和 392.03 kW 的灵活出力，可参与调峰与应急支撑。
+
+\textbf{储能系统}包含两套装置，参数如表~\ref{tab:storage} 所示。其核心功能包括削峰填谷、促进可再生能源消纳、电价套利与快速功率平衡。
+
+\begin{table}[htbp]
+\centering
+\caption{储能系统参数}
+\label{tab:storage}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{参数} & \textbf{节点 16 (A)} & \textbf{节点 29 (B)} \\
+\midrule
+额定容量 (kWh) & 720 & 880 \\
+额定功率 (kW) & 180 & 220 \\
+SOC 运行范围 & 10\%--95\% & 10\%--95\% \\
+初始 SOC & $\approx 57.7\%$ & $\approx 57.7\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{负荷资源与系统供需特征}
+
+各类负荷的典型日曲线差异显著：居民负荷呈早晚双峰，商业负荷日间平台，工业负荷较平稳，EV 充电集中于晚高峰。系统总峰荷为 2199.59 kW，谷荷 1237.36 kW，日均负荷约 1766.3 kW。图~\ref{fig:vpp_panorama} (h) 给出了负荷构成堆叠情况。
+
+基于 15 分钟步长的 96 点数据，系统供需统计如表~\ref{tab:balance} 所示。本地电源最大出力 1362.4 kW，相对于峰荷的渗透率约为 62\%，属高比例分布式能源接入场景，仍需从主网购入 312.5--994.2 kW 功率维持平衡。
+
+\begin{table}[htbp]
+\centering
+\caption{系统供需平衡统计数据（24 小时）}
+\label{tab:balance}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{指标} & \textbf{最小值} & \textbf{最大值} & \textbf{平均值} \\
+\midrule
+系统总负荷 (kW) & 1237.4 & 2199.6 & 1766.3 \\
+本地总发电 (kW) & 657.7 & 1362.4 & 1027.9 \\
+可再生能源发电 (kW) & 210.7 & 882.5 & 499.6 \\
+可控电源发电 (kW) & 367.2 & 621.9 & 458.2 \\
+净负荷/主网购电 (kW) & 312.5 & 994.2 & 738.4 \\
+实时电价 (元/kWh) & 0.280 & 1.021 & 0.645 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{仿真数据生成机制}
+\label{sec:vpp_data_gen}
+
+\subsection{两阶段生成架构}
+
+仿真数据生成采用“静态建模 + 动态仿真”的两阶段架构。第一阶段解析工程文件构建完整的 33 节点系统静态数据集；第二阶段以种子数据为模板，通过实时仿真引擎连续生成 1 分钟分辨率的滚动运行数据。
+
+\subsection{阶段一：静态资产构建}
+
+构建脚本从以下源文件提取信息：
+\begin{itemize}
+\item \texttt{33节点数据.xlsx}：节点参数、96 点有功/无功负荷、发电及储能 SOC 时序；
+\item \texttt{33节点拓扑Excel节点类型.json}：节点列表与支路连接关系；
+\item \texttt{33节点拓扑物理映射.pptx}：可视化布局坐标。
+\end{itemize}
+
+利用 Python 标准库直接解析 OpenXML 格式的 Excel 文件，无需第三方依赖。拓扑坐标通过 EMU 转换归一化。
+
+\textbf{电价模型}：实时电价基于净负荷与可再生能源出力生成：
+\begin{equation}
+P_{\text{price}}(t) = 0.38 + 0.44 \cdot \frac{P_{\text{net}}(t) - P_{\text{net,min}}}{P_{\text{net,max}} - P_{\text{net,min}}} + P_{\text{peak}}(t) - 0.08 \cdot \frac{P_{\text{re}}(t)}{P_{\text{re,max}}},
+\label{eq:price_model}
+\end{equation}
+其中 $P_{\text{peak}}(t)$ 为分时附加项（早高峰 +0.09，晚高峰 +0.22，深谷 -0.05 元/kWh），电价区间限制在 $[0.28, 1.18]$ 元/kWh。
+
+\textbf{日前预测曲线}引入调制与修正因子，模拟预测误差：
+\begin{equation}
+\hat{y}(t) = 0.72 \cdot \bar{y}(t) \cdot m(t) + 0.28 \cdot y(t) \cdot c(t),
+\label{eq:forecast_model}
+\end{equation}
+其中 $\bar{y}(t)$ 为三点滑动平均，$m(t) = 1 + A \sin(2\pi t / N + \varphi)$，$c(t) = 1 + 0.45A \cos(4\pi t / N + 0.6\varphi)$，负荷取 $A=0.07$，可再生能源取 $A=0.10$，$\varphi$ 随节点变化。
+
+\subsection{阶段二：实时仿真引擎}
+
+实时仿真引擎以 1 分钟步长连续推进，维护 30 天（43200 点）的滚动窗口，为 LSTM 等模型提供持续的训练数据。
+
+\begin{table}[htbp]
+\centering
+\caption{实时仿真引擎参数}
+\label{tab:sim_params}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{参数} & \textbf{值/设定} \\
+\midrule
+时间步长 & 1 分钟 \\
+每日步数 & 1440 \\
+滚动窗口 & 30 天 (43200 点) \\
+推进速率 & 默认每秒 1 个仿真分钟 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+核心生成模型引入季节偏置 $B_{\text{seasonal}}$、天气偏置 $B_{\text{weather}}$ 以及日内形状因子 $C_{\text{daytime}}$、$C_{\text{peak}}$、$C_{\text{morning}}$，叠加伪随机噪声后得到各时刻的光伏出力 $P_{\text{pv}}$、系统负荷 $P_{\text{load}}$ 和实时电价 $P_{\text{price}}$。以光伏为例：
+\begin{equation}
+P_{\text{pv}}(t) = P_{\text{pv,seed}}(t) \cdot B_{\text{weather}} \cdot (0.85 + 0.22\,C_{\text{daytime}}) \cdot [1 - 0.15\,\max(0, \sin(0.09s+0.37i))] + \varepsilon_1,
+\end{equation}
+其中 $\varepsilon_1 \sim U(-6,6)$ kW，最终限幅于合理区间。负荷与电价生成遵循类似的多因子叠加形式，并附加晚高峰增量。
+
+\noindent \textbf{伪随机噪声的可复现性}由确定性种子保证：
+\begin{equation}
+\text{seed}(s, i, salt) = (s+1) \times 100003 + i \times 997 + salt \times 131,
+\end{equation}
+$s$ 为仿真步序号，$i$ 为窗口内索引，$salt$ 区分物理量。
+
+\subsection{数据输出格式}
+
+仿真引擎输出的 CSV 文件包含时间戳、累计小时数、时段序号、光伏/负荷出力及电价，示例格式如表~\ref{tab:csv_format}。
+
+\begin{table}[htbp]
+\centering
+\caption{仿真输出 CSV 字段}
+\label{tab:csv_format}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{字段} & \textbf{含义} & \textbf{示例值} \\
+\midrule
+\texttt{Datetime} & 时间戳 & 2026-04-21 08:15:00 \\
+\texttt{Hour} & 累计小时 & 8.25 \\
+\texttt{Period} & 时段序号 & 1--43200 \\
+\texttt{PV\_kW} & 光伏/本地发电 (kW) & 356.72 \\
+\texttt{Load\_kW} & 系统总负荷 (kW) & 1834.50 \\
+\texttt{Price\_CNY\_kWh} & 实时电价 (元/kWh) & 0.685 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{多微网划分与协调优化}
+\label{sec:vpp_multi_mg}
+
+\subsection{微网划分}
+
+通过断开指定联络线（(5,6) 与 (6,26)），33 节点系统被划为三个互联微网，详见表~\ref{tab:mg_partition}。
+
+\begin{table}[htbp]
+\centering
+\caption{默认微网划分方案}
+\label{tab:mg_partition}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{微网} & \textbf{节点范围} & \textbf{储能} & \textbf{可再生能源} & \textbf{可控电源} \\
+\midrule
+MG-A & 2--5, 19--25 & — & 节点 21 (PV, 465 kW) & 节点 23,24 (Diesel) \\
+MG-B & 6--18 & 节点 16 (720 kWh) & 节点 15 (Wind, 251 kW) & — \\
+MG-C & 26--33 & 节点 29 (880 kWh) & 节点 27 (Wind, 375 kW) & 节点 30 (CHP, 392 kW) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+划分算法基于广度优先搜索连通分量，自动排除主网节点与断开的联络线。
+
+\subsection{储能优化调度算法}
+
+储能充放电决策采用动态规划求解，支持三种优化目标。
+
+\textbf{经济优先 (Economic)}：
+\begin{equation}
+\min \sum_{t=1}^{T} \left[ P_{\text{grid}}(t) \cdot \pi(t) \cdot \Delta t + |P_{\text{batt}}(t)| \cdot \Delta t \cdot 0.003 \right].
+\label{eq:dp_economic}
+\end{equation}
+
+\textbf{低碳优先 (Low Carbon)}：
+\begin{equation}
+\min \sum_{t=1}^{T} \bigl[ P_{\text{import}}(t) \cdot \Delta t + 0.04\,P_{\text{export}}(t) \cdot \Delta t + 0.012\,|P_{\text{batt}}(t)| \cdot \Delta t + 0.15\,\pi(t)\,P_{\text{import}}(t) \cdot \Delta t \bigr].
+\end{equation}
+
+\textbf{负荷优先 (Load Priority)}：
+\begin{equation}
+\min \sum_{t=1}^{T} \left[ 0.012\,P_{\text{import}}^2(t) \cdot \Delta t + 0.08\,P_{\text{import}}(t) \cdot \Delta t + 0.01\,|P_{\text{batt}}(t)| \cdot \Delta t \right].
+\end{equation}
+
+所有目标均受储能功率、容量及 SOC 边界约束：
+\begin{align}
+-P_{\max} &\leq P_{\text{batt}}(t) \leq P_{\max}, \\
+SOC_{\min} &\leq SOC(t) \leq SOC_{\max}, \\
+SOC(t+1) &= SOC(t) - P_{\text{batt}}(t) \cdot \Delta t, \\
+SOC(0) &= SOC_0,\quad SOC(T) = SOC_T.
+\end{align}
+
+DP 状态空间离散化参见表~\ref{tab:dp_discretize}。
+
+\begin{table}[htbp]
+\centering
+\caption{动态规划离散化设置}
+\label{tab:dp_discretize}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{参数} & \textbf{取值} \\
+\midrule
+SOC 离散步长 & 0.5 kWh（步长 $\le 5$ min 时取 1.0 kWh） \\
+功率离散步长 & 2.0 kW（步长 $\le 5$ min 时取 5.0 kW） \\
+状态数 & $(SOC_{\max}-SOC_{\min})/\Delta SOC + 1$ \\
+时间复杂度 & $O(T \cdot N_{\text{states}} \cdot N_{\text{power}})$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{微网间能量互济}
+
+当某微网功率盈余而相邻微网存在缺额时，通过联络线进行能量交换，交换功率受限于线路容量：
+\begin{equation}
+P_{\text{exchange},A \to B}(t) = \min\bigl(|P_{\text{surplus},A}(t)|,\; P_{\text{deficit},B}(t),\; P_{\text{tie,max}}\bigr).
+\end{equation}
+系统公共连接点功率为各微网扣除互济后的净购电之和：
+\begin{equation}
+P_{\text{PCC}}(t) = \sum_{k} \left[ P_{\text{grid},k}(t) - P_{\text{exchange},k}(t) \right].
+\end{equation}
+
+\section{仿真系统实现技术}
+\label{sec:vpp_impl}
+
+\subsection{技术栈}
+
+系统完全基于 Python 实现，核心依赖如表~\ref{tab:tech_stack}。
+
+\begin{table}[htbp]
+\centering
+\caption{仿真系统技术栈}
+\label{tab:tech_stack}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{模块} & \textbf{依赖} & \textbf{用途} \\
+\midrule
+拓扑构建 & zipfile, xml, json & 解析 Excel/JSON/PPTX \\
+实时仿真 & csv, math, random & 数据生成与 I/O \\
+优化决策 & math, collections & DP 算法 \\
+预测模型 & PyTorch, scikit-learn & LSTM 预测 \\
+数据处理 & pandas, numpy & 时序操作 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{关键设计决策}
+
+\textbf{确定性伪随机}：噪声种子由仿真步与空间索引共同决定，保证实验可复现。
+
+\textbf{原子写入}：先写临时文件再原子替换，防止读写冲突。
+
+\textbf{30 天滚动窗口}：为数据驱动模型提供充足的训练样本，同时控制存储开销。
+
+\textbf{后端闭环同步}：仿真引擎可按设定间隔（如 15 分钟）自动触发预测与决策刷新，形成完整的“数据生成—预测—决策”闭环。
+
+\section{预测-决策一体化闭环与数据飞轮}
+\label{sec:vpp_flywheel}
+
+虚拟电厂的价值实现不仅依赖于单体模型的精度，更取决于预测结果能否无延迟地驱动优化决策。传统的“分离式”做法——预测输出后由人工解读、再手动设定控制参数——存在明显的信息断层与时效性损失。本文所构建的仿真框架将预测、语义增强与调度决策紧密耦合，形成了自动流转的闭环。
+
+\paragraph{联合框架相较于分离模式的核心优势}
+
+如表~\ref{tab:integrated_vs_separate} 所示，一体化设计在时效性、信息一致性、极端事件响应及全局最优性等方面具有系统级提升。
+
+\begin{table}[htbp]
+\centering
+\caption{预测-决策分离模式与联合框架的对比}
+\label{tab:integrated_vs_separate}
+\begin{tabular}{@{}p{2.8cm}p{4.8cm}p{5.4cm}@{}}
+\toprule
+\textbf{维度} & \textbf{分离做法} & \textbf{联合框架} \\
+\midrule
+时效性 & 预测完成后需人工查看，决策滞后 & 预测输出自动触发决策，15 分钟内完成闭环 \\
+信息一致性 & 决策时可能引用过时预测版本 & 决策模块直接读取最新 CSV，版本严格一致 \\
+极端事件响应 & VLM 已修正预测，但决策未感知 & 修正后预测直接流入决策，储能可提前备电 \\
+全局最优性 & 预测仅追求统计误差，与决策解耦 & 预测知晓决策所需（如峰谷区分），可针对关键时段提升精度 \\
+溯源与解释 & 决策依据不透明 & \texttt{correction\_reason} 与解释文本保留完整推理链 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+核心论点在于：预测精度的经济价值只有在与决策实时耦合时才能充分兑现。例如，VLM 检测到“明日冷空气到达”后，将次日负荷预测上调约 25\%；联合框架下，优化器自动将储能在低谷时段充满，于高峰时段释放，覆盖增量负荷，从而避免高价购电。若采用分离模式，即便预测已修正，决策端仍可能沿用旧策略，错失响应窗口。
+
+\paragraph{数据飞轮效应}
+
+联合框架的另一深层价值在于驱动“数据飞轮”持续加速。这里，预测-决策闭环相当于飞轮的传动轴：预测精度的提升直接转化为更优的调度决策与经济效益，而每一次决策执行所积累的真实运行数据又反哺预测模型与语义推理层的迭代优化，形成“更好预测 → 更优决策 → 更多高质量数据 → 再次提升预测”的正反馈循环。若预测与决策分离，则飞轮在每一环都需要人工衔接，动能大幅衰减，难以实现持续自主进化。
+
+可见，仿真系统不仅是算法验证的沙箱，更是预测-决策协同优化的使能平台。后续章节正是在此仿真环境基础上，对预测模型、语义增强框架以及多微网调控策略进行系统性评估。
+
+\section{本章小结}
+\label{sec:vpp_summary}
+
+本章完整构建了基于 IEEE 33 节点系统的虚拟电厂仿真环境。在配电网络拓扑建模中，详述了节点与支路的数据模型及辐射状结构；分布式资源配置方面，配置了光伏、风电、柴油发电、CHP、储能以及多种负荷类型，形成了峰荷约 2.2 MW、本地装机近 1.95 MW 的高比例可再生能源系统。仿真数据生成采用“静态建模+动态仿真”两阶段架构，通过多因子叠加与可控噪声生成 1 分钟分辨率的滚动时序，并内置日前预测偏差模型。多微网划分与动态规划调度算法为后续协调优化提供了求解框架。最后，阐述了预测-决策一体化闭环相对于分离模式的压倒性优势，以及由此驱动的数据飞轮效应，为全文的智能调控研究奠定了仿真基础。
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{figures/vpp_data_visualization.pdf}
+    \caption{虚拟电厂 24 小时全景运行数据可视化。(a) 系统功率平衡总览；(b) 可再生能源各节点出力；(c) 可控电源各节点出力；(d) 储能 SOC 曲线；(e) 电价曲线；(f) 无功功率平衡；(g) 日前预测 vs 实际；(h) 负荷构成堆叠图。}
+    \label{fig:vpp_panorama}
+\end{figure}

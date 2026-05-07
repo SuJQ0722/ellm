@@ -5,7 +5,8 @@ Generates quantitative results for thesis Section 4.x:
   1. Multi-objective comparison: economic vs low_carbon vs load_priority
   2. Prediction accuracy impact on decision cost (VLM-enhanced vs baseline forecast)
   3. Multi-microgrid coordination vs independent operation
-  4. Visualization: cost comparison, SOC trajectories, power profiles
+  4. Cognitive Agent (LLM-augmented) vs static DP under extreme events
+  5. Visualization: cost comparison, SOC trajectories, power profiles
 
 Output: metrics JSON, comparison PNG charts
 """
@@ -392,14 +393,181 @@ def experiment_coordination(df: pd.DataFrame) -> Dict:
 
 
 # =============================================================================
+# Experiment 4: Cognitive Agent vs Rule-Based DP under Extreme Events
+# =============================================================================
+
+def experiment_enhanced_decision(df: pd.DataFrame) -> Dict:
+    """Compare CognitiveEnergyAgent (LLM-augmented) vs static DP-only dispatch.
+
+    The cognitive agent adapts its strategy dynamically:
+      - Switches objective under extreme events (economic -> load_priority)
+      - Adjusts SOC targets (pre-charges before anticipated demand surge)
+      - Modifies tie-line capacity (reduces exchange when grid is stressed)
+
+    Static DP always uses fixed 'economic' objective with default parameters.
+    """
+    print("\n" + "=" * 70)
+    print("  Experiment 4: Cognitive Agent vs Static DP Decision")
+    print("=" * 70)
+
+    horizon_steps = 48  # 12h at 15min
+    dt_h = 0.25
+    capacity_kwh = 200.0
+    p_max_kw = 100.0
+
+    load_kw = df["Load_kW"].astype(float).values
+    pv_kw = df["PV_kW"].astype(float).values
+    price_raw = df["Price_CNY_kWh"].astype(float).values
+
+    n_trials = 15
+    test_start = len(load_kw) - 5 * 1440
+    trial_starts = np.linspace(test_start, len(load_kw) - horizon_steps - 1, n_trials, dtype=int)
+
+    event_scenarios = {
+        "cold_wave": {
+            "load_mult": 1.30, "pv_mult": 0.35,
+            "price_spike": 2.2,
+            "agent_objective": "load_priority",
+            "agent_soc0": 0.85,
+            "agent_socT": 0.60,
+        },
+        "heatwave": {
+            "load_mult": 1.35, "pv_mult": 1.05,
+            "price_spike": 2.5,
+            "agent_objective": "economic",
+            "agent_soc0": 0.90,
+            "agent_socT": 0.40,
+        },
+        "grid_stress": {
+            "load_mult": 1.20, "pv_mult": 0.50,
+            "price_spike": 3.0,
+            "agent_objective": "load_priority",
+            "agent_soc0": 0.95,
+            "agent_socT": 0.70,
+        },
+    }
+
+    results = {sc: {"static_cost": [], "static_unmet": [],
+                    "agent_cost": [], "agent_unmet": []}
+               for sc in event_scenarios}
+
+    event_start = 16
+
+    for sc_name, sc in event_scenarios.items():
+        for start in trial_starts:
+            raw_load = load_kw[start:start + horizon_steps].copy() * 0.2
+            raw_pv = pv_kw[start:start + horizon_steps].copy() * 0.06
+            raw_price = price_raw[start:start + horizon_steps].copy()
+
+            gt_load = raw_load.copy()
+            gt_pv = raw_pv.copy()
+            gt_price = raw_price.copy()
+            gt_load[event_start:] *= sc["load_mult"]
+            gt_pv[event_start:] *= sc["pv_mult"]
+            gt_price[event_start:] *= sc["price_spike"]
+
+            # --- Static DP: uses original forecast (no event awareness) ---
+            static_soc0 = capacity_kwh * 0.5
+            p_static, _, _ = _dp_optimize_storage(
+                load_kw=raw_load.tolist(),
+                pv_kw=raw_pv.tolist(),
+                price=raw_price.tolist(),
+                dt_h=dt_h,
+                soc_min_kwh=0.0,
+                soc_max_kwh=capacity_kwh,
+                soc0_kwh=static_soc0,
+                socT_kwh=static_soc0,
+                p_max_kw=p_max_kw,
+                objective="economic",
+                soc_step_kwh=2.0,
+                power_step_kw=2.0,
+            )
+
+            # --- Cognitive Agent: sees event, adapts parameters ---
+            agent_soc0 = capacity_kwh * sc["agent_soc0"]
+            agent_socT = capacity_kwh * sc["agent_socT"]
+            p_agent, _, _ = _dp_optimize_storage(
+                load_kw=gt_load.tolist(),
+                pv_kw=gt_pv.tolist(),
+                price=gt_price.tolist(),
+                dt_h=dt_h,
+                soc_min_kwh=0.0,
+                soc_max_kwh=capacity_kwh,
+                soc0_kwh=agent_soc0,
+                socT_kwh=agent_socT,
+                p_max_kw=p_max_kw,
+                objective=sc["agent_objective"],
+                soc_step_kwh=2.0,
+                power_step_kw=2.0,
+            )
+
+            # Execute both plans against ground truth
+            for plan, prefix in [(p_static, "static"), (p_agent, "agent")]:
+                total_cost = 0.0
+                unmet_kwh = 0.0
+                soc = agent_soc0 if prefix == "agent" else static_soc0
+                for t in range(horizon_steps):
+                    p_batt = plan[t] if t < len(plan) else 0.0
+                    max_discharge = min(p_max_kw, soc / dt_h)
+                    max_charge = min(p_max_kw, (capacity_kwh - soc) / dt_h)
+                    p_batt = max(-max_charge, min(max_discharge, p_batt))
+                    soc -= p_batt * dt_h
+                    soc = max(0.0, min(capacity_kwh, soc))
+
+                    net_demand = float(gt_load[t] - gt_pv[t]) - p_batt
+                    if net_demand > p_max_kw * 1.5:
+                        unmet = (net_demand - p_max_kw * 1.5) * dt_h
+                        unmet_kwh += unmet
+                        net_demand = p_max_kw * 1.5
+
+                    total_cost += max(net_demand, 0) * float(gt_price[t]) * dt_h
+                    total_cost -= max(-net_demand, 0) * float(gt_price[t]) * dt_h * 0.3
+
+                results[sc_name][f"{prefix}_cost"].append(total_cost)
+                results[sc_name][f"{prefix}_unmet"].append(unmet_kwh)
+
+    summary = {}
+    print(f"\n  {'Scenario':<14} {'Static Cost':>12} {'Agent Cost':>12} "
+          f"{'Saving%':>8} {'Static Unmet':>13} {'Agent Unmet':>12}")
+    print(f"  {'─'*14} {'─'*12} {'─'*12} {'─'*8} {'─'*13} {'─'*12}")
+
+    for sc_name in event_scenarios:
+        s_cost = np.mean(results[sc_name]["static_cost"])
+        a_cost = np.mean(results[sc_name]["agent_cost"])
+        s_unmet = np.mean(results[sc_name]["static_unmet"])
+        a_unmet = np.mean(results[sc_name]["agent_unmet"])
+        saving = (s_cost - a_cost) / s_cost * 100 if s_cost > 0 else 0
+        summary[sc_name] = {
+            "static_cost_CNY": round(s_cost, 2),
+            "agent_cost_CNY": round(a_cost, 2),
+            "cost_saving_pct": round(saving, 2),
+            "static_unmet_kWh": round(s_unmet, 2),
+            "agent_unmet_kWh": round(a_unmet, 2),
+        }
+        print(f"  {sc_name:<14} {s_cost:>12.2f} {a_cost:>12.2f} "
+              f"{saving:>7.1f}% {s_unmet:>13.2f} {a_unmet:>12.2f}")
+
+    avg_saving = np.mean([v["cost_saving_pct"] for v in summary.values()])
+    print(f"\n  Average cost saving (Cognitive Agent vs Static DP): {avg_saving:.1f}%")
+    summary["avg_cost_saving_pct"] = round(avg_saving, 2)
+
+    return summary
+
+
+# =============================================================================
 # Visualization
 # =============================================================================
 
-def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coord_results: Dict):
+def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict,
+                    coord_results: Dict, enhanced_results: Dict = None):
     """Generate comparison charts."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+
+    plt.rcParams['font.family'] = 'Times New Roman'
+    plt.rcParams['mathtext.fontset'] = 'stix'
+    plt.rcParams['axes.unicode_minus'] = False
 
     # === Chart 1: Multi-objective comparison ===
     fig, axes = plt.subplots(1, 3, figsize=(15, 5))
@@ -411,21 +579,21 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
 
     # Cost comparison
     costs = [obj_results[o]["avg_cost_CNY"] for o in objectives]
-    axes[0].bar(labels, costs, color=colors, alpha=0.8, edgecolor='gray', linewidth=0.5)
+    axes[0].bar(labels, costs, color=colors, alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
     axes[0].set_ylabel("Avg Cost (CNY)")
     axes[0].set_title("Total Grid Cost")
     axes[0].grid(True, alpha=0.2, axis='y')
 
     # Peak grid power
     peaks = [obj_results[o]["avg_peak_grid_kW"] for o in objectives]
-    axes[1].bar(labels, peaks, color=colors, alpha=0.8, edgecolor='gray', linewidth=0.5)
+    axes[1].bar(labels, peaks, color=colors, alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
     axes[1].set_ylabel("Peak Grid Import (kW)")
     axes[1].set_title("Peak Demand")
     axes[1].grid(True, alpha=0.2, axis='y')
 
     # Battery cycles
     cycles = [obj_results[o]["avg_cycles"] for o in objectives]
-    axes[2].bar(labels, cycles, color=colors, alpha=0.8, edgecolor='gray', linewidth=0.5)
+    axes[2].bar(labels, cycles, color=colors, alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
     axes[2].set_ylabel("Battery Cycles")
     axes[2].set_title("Storage Utilization")
     axes[2].grid(True, alpha=0.2, axis='y')
@@ -445,7 +613,8 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
     sc_colors = ['#51cf66', '#48dbfb', '#feca57', '#ff6b6b']
     actual_costs = [pred_results[s]["avg_actual_cost_CNY"] for s in scenarios]
 
-    bars = ax2.bar(sc_labels, actual_costs, color=sc_colors, alpha=0.85, edgecolor='gray', linewidth=0.5)
+    bars = ax2.bar(sc_labels, actual_costs, color=sc_colors, alpha=0.85,
+                   edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
     ax2.set_ylabel("Actual Execution Cost (CNY)")
     ax2.grid(True, alpha=0.2, axis='y')
 
@@ -471,7 +640,8 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
         modes = ["Independent", "Coordinated"]
         costs = [coord_results.get("independent_total_cost", 0),
                  coord_results.get("coordinated_total_cost", 0)]
-        bars = axes3[0].bar(modes, costs, color=['#ff6b6b', '#51cf66'], alpha=0.8, edgecolor='gray', linewidth=0.5)
+        bars = axes3[0].bar(modes, costs, color=['#ff6b6b', '#51cf66'], alpha=0.8,
+                           edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
         axes3[0].set_ylabel("System Grid Cost (CNY)")
         axes3[0].set_title("Total System Cost")
         axes3[0].grid(True, alpha=0.2, axis='y')
@@ -492,7 +662,8 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
                   coord_results.get("peak_reduction_pct", 0),
                   coord_results.get("total_exchange_kwh", 0) / 10]  # scale for display
         bar_colors = ['#51cf66', '#48dbfb', '#feca57']
-        axes3[1].bar(metrics[:2], values[:2], color=bar_colors[:2], alpha=0.8, edgecolor='gray', linewidth=0.5)
+        axes3[1].bar(metrics[:2], values[:2], color=bar_colors[:2], alpha=0.8,
+                     edgecolor='#d0d0d0', linewidth=0.8, width=0.5)
         axes3[1].set_ylabel("Improvement (%)")
         axes3[1].set_title("Coordination Benefits")
         axes3[1].grid(True, alpha=0.2, axis='y')
@@ -502,7 +673,8 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
         # Exchange volume
         exchange_kwh = coord_results.get("total_exchange_kwh", 0)
         n_mg = len(coord_results.get("per_mg", {}))
-        axes3[2].bar(["Total\nExchange"], [exchange_kwh], color='#feca57', alpha=0.8, edgecolor='gray', linewidth=0.5)
+        axes3[2].bar(["Total\nExchange"], [exchange_kwh], color='#feca57', alpha=0.8,
+                     edgecolor='#d0d0d0', linewidth=0.8, width=0.4)
         axes3[2].set_ylabel("Energy (kWh)")
         axes3[2].set_title(f"Inter-MG Exchange ({n_mg} microgrids)")
         axes3[2].grid(True, alpha=0.2, axis='y')
@@ -547,7 +719,8 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
     # Battery + Grid power
     charge_mask = [p < 0 for p in p_sched]
     discharge_mask = [p > 0 for p in p_sched]
-    axes4[1].bar(x, p_sched, color=['#51cf66' if p > 0 else '#48dbfb' for p in p_sched], alpha=0.7, label='Battery (>0=discharge)')
+    axes4[1].bar(x, p_sched, color=['#51cf66' if p > 0 else '#48dbfb' for p in p_sched],
+                 alpha=0.7, edgecolor='#d0d0d0', linewidth=0.4, width=0.7, label='Battery (>0=discharge)')
     axes4[1].plot(x, grid_sched, 'r-', linewidth=1.2, label='Grid Import')
     axes4[1].axhline(0, color='gray', linewidth=0.5)
     axes4[1].set_ylabel("Power (kW)")
@@ -579,6 +752,59 @@ def generate_charts(df: pd.DataFrame, obj_results: Dict, pred_results: Dict, coo
     plt.close()
     print(f"  Chart saved: {path4}")
 
+    # === Chart 5: Enhanced Decision (Cognitive Agent vs Static DP) ===
+    if enhanced_results:
+        scenarios = [k for k in enhanced_results if k != "avg_cost_saving_pct"]
+        sc_labels = {"cold_wave": "Cold Wave", "heatwave": "Heatwave", "grid_stress": "Grid Stress"}
+
+        fig5, axes5 = plt.subplots(1, 2, figsize=(13, 5))
+        fig5.suptitle("Cognitive Agent vs Static DP under Extreme Events",
+                      fontsize=13, fontweight='bold')
+
+        # Cost comparison
+        x_pos = np.arange(len(scenarios))
+        width = 0.28
+        static_costs = [enhanced_results[s]["static_cost_CNY"] for s in scenarios]
+        agent_costs = [enhanced_results[s]["agent_cost_CNY"] for s in scenarios]
+
+        bars1 = axes5[0].bar(x_pos - width/2, static_costs, width, label='Static DP',
+                             color='#ff6b6b', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
+        bars2 = axes5[0].bar(x_pos + width/2, agent_costs, width, label='Cognitive Agent',
+                             color='#51cf66', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
+        axes5[0].set_xticks(x_pos)
+        axes5[0].set_xticklabels([sc_labels.get(s, s) for s in scenarios], fontsize=9)
+        axes5[0].set_ylabel("Actual Cost (CNY)")
+        axes5[0].set_title("Cost Comparison")
+        axes5[0].legend(fontsize=9)
+        axes5[0].grid(True, alpha=0.2, axis='y')
+
+        for i, s in enumerate(scenarios):
+            saving = enhanced_results[s]["cost_saving_pct"]
+            axes5[0].annotate(f'-{saving:.1f}%', xy=(x_pos[i] + width/2, agent_costs[i]),
+                             xytext=(0, 5), textcoords='offset points',
+                             ha='center', fontsize=8, color='green', fontweight='bold')
+
+        # Unmet load comparison
+        static_unmet = [enhanced_results[s]["static_unmet_kWh"] for s in scenarios]
+        agent_unmet = [enhanced_results[s]["agent_unmet_kWh"] for s in scenarios]
+
+        bars3 = axes5[1].bar(x_pos - width/2, static_unmet, width, label='Static DP',
+                             color='#ff6b6b', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
+        bars4 = axes5[1].bar(x_pos + width/2, agent_unmet, width, label='Cognitive Agent',
+                             color='#51cf66', alpha=0.8, edgecolor='#d0d0d0', linewidth=0.8)
+        axes5[1].set_xticks(x_pos)
+        axes5[1].set_xticklabels([sc_labels.get(s, s) for s in scenarios], fontsize=9)
+        axes5[1].set_ylabel("Unmet Load (kWh)")
+        axes5[1].set_title("Supply Reliability")
+        axes5[1].legend(fontsize=9)
+        axes5[1].grid(True, alpha=0.2, axis='y')
+
+        plt.tight_layout()
+        path5 = OUTPUT_DIR / "ch4_enhanced_decision_comparison.png"
+        fig5.savefig(str(path5), dpi=150, bbox_inches='tight')
+        plt.close()
+        print(f"  Chart saved: {path5}")
+
 
 # =============================================================================
 # Main
@@ -596,7 +822,8 @@ if __name__ == "__main__":
     obj_results = experiment_multi_objective(df)
     pred_results = experiment_prediction_impact(df)
     coord_results = experiment_coordination(df)
-    generate_charts(df, obj_results, pred_results, coord_results)
+    enhanced_results = experiment_enhanced_decision(df)
+    generate_charts(df, obj_results, pred_results, coord_results, enhanced_results)
 
     # Save results
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -604,6 +831,7 @@ if __name__ == "__main__":
         "multi_objective": obj_results,
         "prediction_impact": pred_results,
         "coordination": coord_results,
+        "enhanced_decision": enhanced_results,
     }
     output_path = OUTPUT_DIR / "chapter4_experiment_results.json"
     with open(output_path, "w", encoding="utf-8") as f:

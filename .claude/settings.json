@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(fc-list)",
+      "Read(//usr/share/**)",
+      "Bash(find /mnt/afs_agents -maxdepth 4 -iname \"*times*new*roman*\" -o -iname \"*TimesNewRoman*\" 2>/dev/null | head -5; find /usr -iname \"*times*\" 2>/dev/null | head -5)",
+      "Read(//mnt/afs_agents/**)",
+      "Read(//usr/**)",
+      "Bash(rm -rf ~/.cache/matplotlib/fontlist-*.json ~/.matplotlib/fontList.cache 2>/dev/null; python3 scripts/plot_vpp_week.py 2>&1 | grep -v \"findfont\")"
+    ],
+    "additionalDirectories": [
+      "/root/.cache/matplotlib"
+    ]
+  }
+}

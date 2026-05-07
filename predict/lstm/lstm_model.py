@@ -6,27 +6,16 @@ from typing import Dict, List
 import numpy as np
 import pandas as pd
 
-# Optional ML stack. If unavailable, we will fall back to a simple baseline forecast.
-HAS_ML = True
-try:
-    import joblib
-    import torch
-    from sklearn.preprocessing import MinMaxScaler
-    from torch import nn
-    from torch.utils.data import DataLoader, TensorDataset
-except Exception:
-    HAS_ML = False
-    joblib = None  # type: ignore[assignment]
-    torch = None  # type: ignore[assignment]
-    MinMaxScaler = None  # type: ignore[assignment]
-    nn = None  # type: ignore[assignment]
-    DataLoader = None  # type: ignore[assignment]
-    TensorDataset = None  # type: ignore[assignment]
+import joblib
+import torch
+from sklearn.preprocessing import MinMaxScaler
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
 
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_CSV = ROOT_DIR / "data" / "vpp_24h15min_data.csv"
-MODEL_DIR = Path(__file__).resolve().parent / "models"
+MODEL_DIR = Path(__file__).resolve().parent / "checkpoints"
 OUTPUT_DIR = ROOT_DIR / "data" / "output"
 
 
@@ -39,31 +28,29 @@ TARGET_COLUMN_CANDIDATES = {
 }
 
 
-if HAS_ML:
+class LSTMForecaster(nn.Module):
+    def __init__(self, input_size=1, hidden_size=128, num_layers=2, dropout=0.1):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.lstm = nn.LSTM(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout if num_layers > 1 else 0.0,
+            batch_first=True,
+        )
+        self.head = nn.Linear(hidden_size, 1)
 
-    class LSTMForecaster(nn.Module):
-        def __init__(self, input_size=1, hidden_size=64, num_layers=2, dropout=0.1):
-            super().__init__()
-            self.lstm = nn.LSTM(
-                input_size=input_size,
-                hidden_size=hidden_size,
-                num_layers=num_layers,
-                dropout=dropout if num_layers > 1 else 0.0,
-                batch_first=True,
-            )
-            self.head = nn.Linear(hidden_size, 1)
-
-        def forward(self, x):
-            # x: (batch, seq_len, 1)
-            output, _ = self.lstm(x)
-            last_step = output[:, -1, :]
-            return self.head(last_step)
+    def forward(self, x):
+        output, _ = self.lstm(x)
+        last_step = output[:, -1, :]
+        return self.head(last_step)
 
 
 def set_seed(seed: int = 42):
     np.random.seed(seed)
-    if HAS_ML and torch is not None:
-        torch.manual_seed(seed)
+    torch.manual_seed(seed)
 
 
 def make_sequences(series: np.ndarray, lookback: int):
@@ -85,10 +72,11 @@ def train_model(
     device,
     max_train_samples: int,
     early_stop_patience: int,
+    hidden_size: int = 128,
+    num_layers: int = 2,
 ):
     x, y = make_sequences(series, lookback)
     if max_train_samples > 0 and len(x) > max_train_samples:
-        # Keep recent sequences only to reduce training time on long histories.
         x = x[-max_train_samples:]
         y = y[-max_train_samples:]
     x_tensor = torch.from_numpy(x).unsqueeze(-1)
@@ -97,14 +85,17 @@ def train_model(
     dataset = TensorDataset(x_tensor, y_tensor)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
 
-    model = LSTMForecaster().to(device)
+    model = LSTMForecaster(hidden_size=hidden_size, num_layers=num_layers).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
+
+    from tqdm import tqdm
 
     model.train()
     best_epoch_loss = float("inf")
     stale_epochs = 0
-    for _ in range(epochs):
+    pbar = tqdm(range(epochs), desc="LSTM Training", unit="epoch")
+    for epoch in pbar:
         epoch_loss_sum = 0.0
         epoch_items = 0
         for batch_x, batch_y in loader:
@@ -120,12 +111,14 @@ def train_model(
             epoch_items += batch_n
 
         epoch_loss = epoch_loss_sum / max(1, epoch_items)
+        pbar.set_postfix(loss=f"{epoch_loss:.6f}", best=f"{best_epoch_loss:.6f}")
         if epoch_loss < (best_epoch_loss - 1e-5):
             best_epoch_loss = epoch_loss
             stale_epochs = 0
         else:
             stale_epochs += 1
             if stale_epochs >= early_stop_patience:
+                pbar.close()
                 break
 
     return model
@@ -157,6 +150,8 @@ def load_or_train(
     retrain: bool,
     max_train_samples: int,
     early_stop_patience: int,
+    hidden_size: int = 128,
+    num_layers: int = 2,
 ):
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     model_path = MODEL_DIR / f"lstm_{target_name}.pt"
@@ -164,11 +159,20 @@ def load_or_train(
     config_path = MODEL_DIR / f"config_{target_name}.json"
 
     if model_path.exists() and scaler_path.exists() and not retrain:
-        model = LSTMForecaster().to(device)
-        model.load_state_dict(torch.load(model_path, map_location=device))
+        state = torch.load(model_path, map_location=device, weights_only=True)
+        hs = state["head.weight"].shape[1]
+        nl = sum(1 for k in state if k.startswith("lstm.weight_ih_l"))
+        trained_lookback = None
+        if config_path.exists():
+            cfg = json.loads(config_path.read_text())
+            trained_lookback = cfg.get("lookback")
+        model = LSTMForecaster(hidden_size=hs, num_layers=nl).to(device)
+        model.load_state_dict(state)
         scaler = joblib.load(scaler_path)
-        return model, scaler
+        return model, scaler, trained_lookback
 
+    print(f"Training LSTM for target={target_name}, lookback={lookback}, "
+          f"hidden={hidden_size}, epochs={epochs}...")
     scaler = MinMaxScaler()
     scaled = scaler.fit_transform(series.reshape(-1, 1)).reshape(-1)
     model = train_model(
@@ -180,6 +184,8 @@ def load_or_train(
         device,
         max_train_samples=max_train_samples,
         early_stop_patience=early_stop_patience,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
     )
     torch.save(model.state_dict(), model_path)
     joblib.dump(scaler, scaler_path)
@@ -187,6 +193,8 @@ def load_or_train(
         json.dumps(
             {
                 "lookback": lookback,
+                "hidden_size": hidden_size,
+                "num_layers": num_layers,
                 "epochs": epochs,
                 "batch_size": batch_size,
                 "lr": lr,
@@ -198,7 +206,7 @@ def load_or_train(
         ),
         encoding="utf-8",
     )
-    return model, scaler
+    return model, scaler, lookback
 
 
 def _resolve_target_column(df: pd.DataFrame, target_name: str) -> str:
@@ -249,16 +257,12 @@ def forecast_target(
 
     # For very small datasets (e.g., 96 points/day), prefer baseline.
     safe_lookback = int(min(max(4, lookback), max(4, series.size - 2)))
-    if not HAS_ML:
-        if strict_ml:
-            raise RuntimeError("ML stack not available. Install torch, scikit-learn, joblib.")
-        return baseline_forecast(series, steps)
     if series.size < (safe_lookback + 8):
         if strict_ml:
             raise ValueError(f"not enough history points for LSTM: size={series.size} lookback={safe_lookback}")
         return baseline_forecast(series, steps)
 
-    model, scaler = load_or_train(
+    model, scaler, trained_lookback = load_or_train(
         target_name=target_name,
         series=series,
         lookback=safe_lookback,
@@ -269,7 +273,11 @@ def forecast_target(
         retrain=args.retrain,
         max_train_samples=args.max_train_samples,
         early_stop_patience=args.early_stop_patience,
+        hidden_size=getattr(args, "hidden_size", 128),
+        num_layers=getattr(args, "num_layers", 2),
     )
+    if trained_lookback is not None:
+        safe_lookback = min(trained_lookback, series.size - 1)
     scaled = scaler.transform(series.reshape(-1, 1)).reshape(-1)
     last_window = scaled[-safe_lookback:]
     scaled_preds = iterative_forecast(model, last_window, steps, args.device)
@@ -292,9 +300,6 @@ def forecast_recent_window(
     Default lookback=96 corresponds to 96 minutes of 1-min-interval data (~1.5 h context).
     This function is intended to be called by the local Flask service for one-shot inference.
     """
-    if not HAS_ML:
-        raise RuntimeError("ML stack not available. Install torch, scikit-learn, joblib.")
-
     p = Path(csv_path)
     if not p.exists():
         raise FileNotFoundError(f"CSV not found: {csv_path}")
@@ -309,12 +314,14 @@ def forecast_recent_window(
         pass
 
     args = _Args()
-    args.epochs = 8
-    args.batch_size = 256
-    args.lr = 1e-3
+    args.epochs = 50
+    args.batch_size = 128
+    args.lr = 5e-4
     args.retrain = retrain
-    args.max_train_samples = 12000
-    args.early_stop_patience = 2
+    args.max_train_samples = 40000
+    args.early_stop_patience = 8
+    args.hidden_size = 128
+    args.num_layers = 2
     args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     outputs: Dict[str, np.ndarray] = {}
@@ -373,21 +380,18 @@ def _ensure_datetime(df: pd.DataFrame, base_date: str) -> pd.DataFrame:
 def main():
     parser = argparse.ArgumentParser(description="Train or load LSTM models and forecast 12h.")
     parser.add_argument("--csv", type=str, default=str(DEFAULT_CSV))
-    parser.add_argument("--lookback", type=int, default=96, help="lookback window in rows; 96 rows = 96 min for 1min data")
+    parser.add_argument("--lookback", type=int, default=1440, help="lookback window in rows; 1440 rows = 24h for 1min data")
     parser.add_argument("--steps", type=int, default=None, help="forecast horizon in rows; if omitted, auto-set to 12h by data interval")
-    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--max-train-samples", type=int, default=12000, help="cap training sequences for speed; keep most recent samples")
-    parser.add_argument("--early-stop-patience", type=int, default=2, help="stop when epoch loss does not improve for N epochs")
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--max-train-samples", type=int, default=40000, help="cap training sequences for speed; keep most recent samples")
+    parser.add_argument("--early-stop-patience", type=int, default=10, help="stop when epoch loss does not improve for N epochs")
     parser.add_argument("--retrain", action="store_true")
     parser.add_argument("--base-date", type=str, default="2026-01-01", help="used when CSV has only 'Hour'")
     args = parser.parse_args()
 
-    if HAS_ML and torch is not None:
-        args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        args.device = None
+    args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     csv_path = Path(args.csv)
     if not csv_path.exists():

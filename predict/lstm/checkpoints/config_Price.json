@@ -1,8 +1,10 @@
 {
-  "lookback": 96,
-  "epochs": 8,
+  "lookback": 1440,
+  "hidden_size": 128,
+  "num_layers": 2,
+  "epochs": 80,
   "batch_size": 256,
-  "lr": 0.001,
-  "max_train_samples": 12000,
-  "early_stop_patience": 2
+  "lr": 0.0005,
+  "max_train_samples": 40000,
+  "early_stop_patience": 10
 }
