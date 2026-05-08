@@ -42,13 +42,16 @@ def _run_lstm(csv_path: str, targets: List[str], steps: int,
 
 
 def _run_timellm(csv_path: str, targets: List[str], steps: int,
-                 lookback: int) -> Dict[str, np.ndarray]:
+                 lookback: int, original_csv: str = "",
+                 window_rows: int = 0) -> Dict[str, np.ndarray]:
     from predict.timellm.timellm_model import forecast_recent_window
+    use_csv = original_csv if original_csv else csv_path
     return forecast_recent_window(
-        csv_path=csv_path,
+        csv_path=use_csv,
         targets=targets,
         steps=steps,
         lookback=lookback,
+        window_rows=window_rows,
     )
 
 
@@ -152,9 +155,7 @@ def visualize_predictions(
         "axes.labelsize": 9,
         "legend.fontsize": 7.5,
         "legend.framealpha": 0.9,
-        "axes.grid": True,
-        "grid.alpha": 0.25,
-        "grid.linewidth": 0.4,
+        "axes.grid": False,
         "lines.linewidth": 1.0,
         "axes.spines.top": False,
         "axes.spines.right": False,
@@ -173,6 +174,31 @@ def visualize_predictions(
     run_timellm = method in ("timellm", "all")
 
     df = pd.read_csv(csv_path, encoding="utf-8-sig")
+
+    # Resample to 15-min FIRST so holdout and predictions share the same resolution
+    if "Datetime" not in df.columns and "Hour" in df.columns:
+        import pandas as _pd
+        base = _pd.Timestamp("2026-01-01")
+        hours = pd.to_numeric(df["Hour"], errors="coerce").astype(float)
+        df["Datetime"] = base + pd.to_timedelta(hours, unit="h")
+    else:
+        df["Datetime"] = pd.to_datetime(df["Datetime"], errors="coerce")
+    df = df.sort_values("Datetime").reset_index(drop=True)
+
+    dt = df["Datetime"].dropna()
+    if dt.size >= 2:
+        median_s = float(dt.diff().dropna().dt.total_seconds().median())
+        if median_s < 15 * 60:
+            num_cols = [c for c in ["PV_kW", "Load_kW", "Price_CNY_kWh",
+                                    "PV_MW", "Load_MW", "Price_CNY/kWh"] if c in df.columns]
+            df = (
+                df.set_index("Datetime")[num_cols]
+                .resample("15min")
+                .mean()
+                .dropna()
+                .reset_index()
+            )
+
     col_map = {
         "Load": next((c for c in ["Load_kW", "Load_MW"] if c in df.columns), None),
         "PV": next((c for c in ["PV_kW", "PV_MW"] if c in df.columns), None),
@@ -186,93 +212,93 @@ def visualize_predictions(
     }
 
     horizons = [
-        ("1h", 60),
-        ("4h", 240),
-        ("24h", 1440),
+        ("1h", 4),
+        ("4h", 16),
+        ("12h", 48),
     ]
+    max_steps = 48
 
     n_cols = len(targets)
     fig, axes = plt.subplots(3, n_cols, figsize=(4.5 * n_cols, 10))
 
+    if len(df) <= max_steps + lookback:
+        print(f"[WARN] Not enough data for holdout")
+        return []
+
+    # Always hold out the last 48 15-min steps; predict once
+    hist_len = min(max_steps, lookback)
+
+    df_input = df.iloc[:-max_steps]
+    df_holdout = df.iloc[-max_steps:]
+
+    tmp_file = tempfile.NamedTemporaryFile(
+        suffix=".csv", delete=False, mode="w", encoding="utf-8-sig")
+    df_input.to_csv(tmp_file, index=False)
+    tmp_file.close()
+    tmp_csv = tmp_file.name
+
+    lstm_results = None
+    timellm_results = None
+
+    if run_lstm:
+        try:
+            lstm_results = _run_lstm(tmp_csv, targets, max_steps, lookback, retrain)
+        except Exception as e:
+            print(f"[WARN] LSTM forecast failed: {e}")
+
+    if run_timellm:
+        try:
+            timellm_results = _run_timellm(tmp_csv, targets, max_steps, lookback)
+        except Exception as e:
+            print(f"[WARN] TimeLLM forecast failed: {e}")
+
+    import os
+    os.unlink(tmp_csv)
+
     for row_idx, (horizon_label, steps) in enumerate(horizons):
-        if len(df) <= steps + lookback:
-            print(f"[WARN] Not enough data for {horizon_label} holdout")
-            continue
-
-        # History context to show before prediction starts
-        hist_len = min(steps, lookback)
-
-        df_input = df.iloc[:-steps]
-        df_holdout = df.iloc[-steps:]
-
-        tmp_file = tempfile.NamedTemporaryFile(
-            suffix=".csv", delete=False, mode="w", encoding="utf-8-sig")
-        df_input.to_csv(tmp_file, index=False)
-        tmp_file.close()
-        tmp_csv = tmp_file.name
-
-        lstm_results = None
-        timellm_results = None
-
-        if run_lstm:
-            try:
-                lstm_results = _run_lstm(tmp_csv, targets, steps, lookback, retrain)
-            except Exception as e:
-                print(f"[WARN] LSTM forecast failed ({horizon_label}): {e}")
-
-        if run_timellm:
-            try:
-                timellm_results = _run_timellm(tmp_csv, targets, steps, lookback)
-            except Exception as e:
-                print(f"[WARN] TimeLLM forecast failed ({horizon_label}): {e}")
-
-        import os
-        os.unlink(tmp_csv)
-
         for col_idx, target in enumerate(targets):
             ax = axes[row_idx, col_idx]
             hist_col = col_map.get(target)
 
-            # x=0: last known value (given anchor)
-            # x=1..steps: forecast / GT zone
             if hist_col and hist_col in df_input.columns:
                 anchor = df_input[hist_col].values[-1]
 
                 # History: ends at x=0 (anchor point)
-                hist_vals = df_input[hist_col].values[-hist_len:]
-                hist_x = np.arange(-hist_len + 1, 1)
+                show_hist = min(steps, hist_len)
+                hist_vals = df_input[hist_col].values[-show_hist:]
+                hist_x = np.arange(-show_hist + 1, 1)
                 ax.plot(hist_x, hist_vals,
-                        color="#888888", lw=0.8, label="History")
+                        color="#BBBBBB", lw=0.7, label="History")
 
-                # GT: anchor + holdout (all start at x=0)
+                # GT: subdued style
                 if hist_col in df_holdout.columns:
                     gt = np.concatenate([[anchor],
                                          df_holdout[hist_col].values[:steps]])
                     gt_x = np.arange(0, len(gt))
                     ax.plot(gt_x, gt,
-                            color="#000000", lw=1.2, label="Ground Truth")
+                            color="#888888", lw=1.0, ls="-", label="Ground Truth")
 
-                # Predictions: anchor + model output (start at x=0)
+                # LSTM: bold red
                 if lstm_results and target in lstm_results:
                     vals = np.concatenate([[anchor],
                                            lstm_results[target][:steps]])
                     ax.plot(np.arange(0, len(vals)), vals,
-                            color="#D62728", lw=0.9, ls="--", label="LSTM")
+                            color="#D62728", lw=1.6, ls="-", label="LSTM")
 
+                # TimeLLM: bold blue
                 if timellm_results and target in timellm_results:
                     vals = np.concatenate([[anchor],
                                            timellm_results[target][:steps]])
                     ax.plot(np.arange(0, len(vals)), vals,
-                            color="#1F77B4", lw=0.9, ls="-.", label="TimeLLM")
+                            color="#1F77B4", lw=1.6, ls="--", label="Time-LLM")
 
             ax.axvline(0, color="#AAAAAA", lw=0.6, ls=":")
-            ax.set_xlabel("Time Step (1min)")
+            ax.set_xlabel("Time Step (15min)")
             ax.set_ylabel(ylabel_map.get(target, "Value"))
             ax.set_title(f"{target} — {horizon_label}")
-            ax.legend(loc="upper right")
+            ax.legend(loc="upper left")
 
-    title_methods = {"lstm": "LSTM", "timellm": "TimeLLM", "all": "LSTM vs TimeLLM"}
-    fig.suptitle(f"Prediction Comparison — {title_methods.get(method, method)}",
+    fig.suptitle("Prediction Comparison — LSTM vs Time-LLM",
                  fontsize=13, fontweight="bold", y=0.995)
     fig.tight_layout(rect=[0, 0, 1, 0.98])
 

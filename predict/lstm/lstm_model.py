@@ -1,5 +1,6 @@
 import argparse
 import json
+import random
 from pathlib import Path
 from typing import Dict, List
 
@@ -18,46 +19,61 @@ DEFAULT_CSV = ROOT_DIR / "data" / "vpp_24h15min_data.csv"
 MODEL_DIR = Path(__file__).resolve().parent / "checkpoints"
 OUTPUT_DIR = ROOT_DIR / "data" / "output"
 
+FORECAST_STEPS = 48
 
 TARGET_COLUMN_CANDIDATES = {
-    # Default data source (1min interval, 30 days): kW units
     "Load": ["Load_MW", "Load_kW"],
     "PV": ["PV_MW", "PV_kW"],
-    # Real-time electricity price
     "Price": ["Price_CNY_kWh", "Price_CNY/kWh"],
 }
 
 
-class LSTMForecaster(nn.Module):
-    def __init__(self, input_size=1, hidden_size=128, num_layers=2, dropout=0.1):
+class LSTMDirect(nn.Module):
+    """LSTM encoder with direct multi-step output (all steps predicted at once)."""
+
+    def __init__(self, input_size=1, hidden_size=128, num_layers=2,
+                 dropout=0.1, forecast_steps=48):
         super().__init__()
         self.hidden_size = hidden_size
         self.num_layers = num_layers
-        self.lstm = nn.LSTM(
+        self.forecast_steps = forecast_steps
+
+        self.encoder = nn.LSTM(
             input_size=input_size,
             hidden_size=hidden_size,
             num_layers=num_layers,
             dropout=dropout if num_layers > 1 else 0.0,
             batch_first=True,
         )
-        self.head = nn.Linear(hidden_size, 1)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_size, forecast_steps),
+        )
 
-    def forward(self, x):
-        output, _ = self.lstm(x)
-        last_step = output[:, -1, :]
-        return self.head(last_step)
+    def forward(self, x, target=None, teacher_forcing_ratio=0.0):
+        output, (h, c) = self.encoder(x)
+        last_output = output[:, -1, :]  # (batch, hidden_size)
+        preds = self.head(last_output)  # (batch, forecast_steps)
+        return preds.unsqueeze(-1)  # (batch, forecast_steps, 1)
+
+
+# Keep alias for backwards compatibility with old checkpoints
+LSTMSeq2Seq = LSTMDirect
 
 
 def set_seed(seed: int = 42):
     np.random.seed(seed)
     torch.manual_seed(seed)
+    random.seed(seed)
 
 
-def make_sequences(series: np.ndarray, lookback: int):
+def make_multi_step_sequences(series: np.ndarray, lookback: int, forecast_steps: int):
     xs, ys = [], []
-    for i in range(len(series) - lookback):
-        xs.append(series[i : i + lookback])
-        ys.append(series[i + lookback])
+    for i in range(len(series) - lookback - forecast_steps + 1):
+        xs.append(series[i: i + lookback])
+        ys.append(series[i + lookback: i + lookback + forecast_steps])
     x = np.array(xs, dtype=np.float32)
     y = np.array(ys, dtype=np.float32)
     return x, y
@@ -66,6 +82,7 @@ def make_sequences(series: np.ndarray, lookback: int):
 def train_model(
     series: np.ndarray,
     lookback: int,
+    forecast_steps: int,
     epochs: int,
     batch_size: int,
     lr: float,
@@ -75,17 +92,22 @@ def train_model(
     hidden_size: int = 128,
     num_layers: int = 2,
 ):
-    x, y = make_sequences(series, lookback)
+    x, y = make_multi_step_sequences(series, lookback, forecast_steps)
     if max_train_samples > 0 and len(x) > max_train_samples:
         x = x[-max_train_samples:]
         y = y[-max_train_samples:]
-    x_tensor = torch.from_numpy(x).unsqueeze(-1)
-    y_tensor = torch.from_numpy(y).unsqueeze(-1)
+
+    x_tensor = torch.from_numpy(x).unsqueeze(-1)  # (N, lookback, 1)
+    y_tensor = torch.from_numpy(y).unsqueeze(-1)  # (N, forecast_steps, 1)
 
     dataset = TensorDataset(x_tensor, y_tensor)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
 
-    model = LSTMForecaster(hidden_size=hidden_size, num_layers=num_layers).to(device)
+    model = LSTMDirect(
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        forecast_steps=forecast_steps,
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
 
@@ -94,7 +116,8 @@ def train_model(
     model.train()
     best_epoch_loss = float("inf")
     stale_epochs = 0
-    pbar = tqdm(range(epochs), desc="LSTM Training", unit="epoch")
+    pbar = tqdm(range(epochs), desc="LSTM Direct Multi-Step Training", unit="epoch")
+
     for epoch in pbar:
         epoch_loss_sum = 0.0
         epoch_items = 0
@@ -105,6 +128,7 @@ def train_model(
             preds = model(batch_x)
             loss = loss_fn(preds, batch_y)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             batch_n = int(batch_x.shape[0])
             epoch_loss_sum += float(loss.item()) * batch_n
@@ -112,7 +136,7 @@ def train_model(
 
         epoch_loss = epoch_loss_sum / max(1, epoch_items)
         pbar.set_postfix(loss=f"{epoch_loss:.6f}", best=f"{best_epoch_loss:.6f}")
-        if epoch_loss < (best_epoch_loss - 1e-5):
+        if epoch_loss < (best_epoch_loss - 1e-6):
             best_epoch_loss = epoch_loss
             stale_epochs = 0
         else:
@@ -124,25 +148,21 @@ def train_model(
     return model
 
 
-def iterative_forecast(model, last_window: np.ndarray, steps: int, device):
-    # Sliding-window (rolling) multi-step forecasting:
-    # append each newly predicted point to the tail of the window.
+def direct_forecast(model, last_window: np.ndarray, steps: int, device):
+    """Single forward pass multi-step prediction."""
     model.eval()
-    window = last_window.copy()
-    preds = []
     with torch.no_grad():
-        for _ in range(steps):
-            x = torch.from_numpy(window).float().unsqueeze(0).unsqueeze(-1).to(device)
-            pred = model(x).cpu().numpy().reshape(-1)[0]
-            preds.append(pred)
-            window = np.concatenate([window[1:], np.array([pred], dtype=np.float32)])
-    return np.array(preds, dtype=np.float32)
+        x = torch.from_numpy(last_window).float().unsqueeze(0).unsqueeze(-1).to(device)
+        preds = model(x, target=None, teacher_forcing_ratio=0.0)
+        out = preds.squeeze(0).squeeze(-1).cpu().numpy()
+    return out[:steps]
 
 
 def load_or_train(
     target_name: str,
     series: np.ndarray,
     lookback: int,
+    forecast_steps: int,
     epochs: int,
     batch_size: int,
     lr: float,
@@ -159,25 +179,34 @@ def load_or_train(
     config_path = MODEL_DIR / f"config_{target_name}.json"
 
     if model_path.exists() and scaler_path.exists() and not retrain:
-        state = torch.load(model_path, map_location=device, weights_only=True)
-        hs = state["head.weight"].shape[1]
-        nl = sum(1 for k in state if k.startswith("lstm.weight_ih_l"))
-        trained_lookback = None
+        cfg = {}
         if config_path.exists():
             cfg = json.loads(config_path.read_text())
-            trained_lookback = cfg.get("lookback")
-        model = LSTMForecaster(hidden_size=hs, num_layers=nl).to(device)
-        model.load_state_dict(state)
-        scaler = joblib.load(scaler_path)
-        return model, scaler, trained_lookback
+        # Force retrain if old architecture (no forecast_steps in config)
+        if "forecast_steps" not in cfg:
+            print(f"  [INFO] Old checkpoint for {target_name} — retraining with Direct Multi-Step...")
+            retrain = True
+        else:
+            trained_lookback = cfg.get("lookback", lookback)
+            trained_fs = cfg.get("forecast_steps", forecast_steps)
+            hs = cfg.get("hidden_size", hidden_size)
+            nl = cfg.get("num_layers", num_layers)
+            model = LSTMDirect(
+                hidden_size=hs, num_layers=nl, forecast_steps=trained_fs
+            ).to(device)
+            state = torch.load(model_path, map_location=device, weights_only=True)
+            model.load_state_dict(state)
+            scaler = joblib.load(scaler_path)
+            return model, scaler, trained_lookback
 
-    print(f"Training LSTM for target={target_name}, lookback={lookback}, "
-          f"hidden={hidden_size}, epochs={epochs}...")
+    print(f"  Training Direct Multi-Step LSTM for target={target_name}, lookback={lookback}, "
+          f"forecast_steps={forecast_steps}, hidden={hidden_size}, epochs={epochs}...")
     scaler = MinMaxScaler()
     scaled = scaler.fit_transform(series.reshape(-1, 1)).reshape(-1)
     model = train_model(
         scaled,
         lookback,
+        forecast_steps,
         epochs,
         batch_size,
         lr,
@@ -193,6 +222,7 @@ def load_or_train(
         json.dumps(
             {
                 "lookback": lookback,
+                "forecast_steps": forecast_steps,
                 "hidden_size": hidden_size,
                 "num_layers": num_layers,
                 "epochs": epochs,
@@ -255,24 +285,25 @@ def forecast_target(
             raise ValueError(f"empty series for target={target_name}")
         return np.zeros(steps, dtype=np.float32)
 
-    # For very small datasets (e.g., 96 points/day), prefer baseline.
-    safe_lookback = int(min(max(4, lookback), max(4, series.size - 2)))
-    if series.size < (safe_lookback + 8):
+    forecast_steps = getattr(args, "forecast_steps", FORECAST_STEPS)
+    safe_lookback = int(min(max(4, lookback), max(4, series.size - forecast_steps - 1)))
+    if series.size < (safe_lookback + forecast_steps + 4):
         if strict_ml:
-            raise ValueError(f"not enough history points for LSTM: size={series.size} lookback={safe_lookback}")
+            raise ValueError(f"not enough history for LSTM: size={series.size}")
         return baseline_forecast(series, steps)
 
     model, scaler, trained_lookback = load_or_train(
         target_name=target_name,
         series=series,
         lookback=safe_lookback,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        lr=args.lr,
+        forecast_steps=forecast_steps,
+        epochs=getattr(args, "epochs", 200),
+        batch_size=getattr(args, "batch_size", 128),
+        lr=getattr(args, "lr", 5e-4),
         device=args.device,
-        retrain=args.retrain,
-        max_train_samples=args.max_train_samples,
-        early_stop_patience=args.early_stop_patience,
+        retrain=getattr(args, "retrain", False),
+        max_train_samples=getattr(args, "max_train_samples", 40000),
+        early_stop_patience=getattr(args, "early_stop_patience", 20),
         hidden_size=getattr(args, "hidden_size", 128),
         num_layers=getattr(args, "num_layers", 2),
     )
@@ -280,8 +311,8 @@ def forecast_target(
         safe_lookback = min(trained_lookback, series.size - 1)
     scaled = scaler.transform(series.reshape(-1, 1)).reshape(-1)
     last_window = scaled[-safe_lookback:]
-    scaled_preds = iterative_forecast(model, last_window, steps, args.device)
-    preds = scaler.inverse_transform(scaled_preds.reshape(-1, 1)).reshape(-1)
+    preds_scaled = direct_forecast(model, last_window, steps, args.device)
+    preds = scaler.inverse_transform(preds_scaled.reshape(-1, 1)).reshape(-1)
     return preds.astype(np.float32)
 
 
@@ -290,15 +321,14 @@ def forecast_recent_window(
     csv_path: str,
     targets: List[str],
     window_rows: int,
-    steps: int,
-    lookback: int = 96,
+    steps: int = 48,
+    lookback: int = 192,
     retrain: bool = False,
     base_date: str = "2026-01-01",
 ) -> Dict[str, np.ndarray]:
     """
-    Load CSV, take the most recent `window_rows`, and forecast `steps` ahead for each target.
-    Default lookback=96 corresponds to 96 minutes of 1-min-interval data (~1.5 h context).
-    This function is intended to be called by the local Flask service for one-shot inference.
+    Load CSV, resample to 15-min intervals, and forecast `steps` ahead for each target.
+    Default lookback=192 (= 48h at 15-min resolution), steps=48 (= 12h).
     """
     p = Path(csv_path)
     if not p.exists():
@@ -307,6 +337,11 @@ def forecast_recent_window(
     df = pd.read_csv(p, encoding="utf-8-sig")
     df = _ensure_datetime(df, base_date)
     df = df.sort_values("Datetime").reset_index(drop=True)
+
+    step_min = infer_step_minutes(df)
+    if step_min < 15:
+        df = _resample_to_15min(df)
+
     if window_rows > 0 and len(df) > window_rows:
         df = df.iloc[-window_rows:].reset_index(drop=True)
 
@@ -314,14 +349,15 @@ def forecast_recent_window(
         pass
 
     args = _Args()
-    args.epochs = 50
+    args.epochs = 200
     args.batch_size = 128
     args.lr = 5e-4
     args.retrain = retrain
     args.max_train_samples = 40000
-    args.early_stop_patience = 8
+    args.early_stop_patience = 20
     args.hidden_size = 128
     args.num_layers = 2
+    args.forecast_steps = FORECAST_STEPS
     args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     outputs: Dict[str, np.ndarray] = {}
@@ -354,6 +390,19 @@ def build_future_index(df: pd.DataFrame, steps: int):
     return future_index
 
 
+def _resample_to_15min(df: pd.DataFrame) -> pd.DataFrame:
+    num_cols = [c for c in ["PV_kW", "Load_kW", "Price_CNY_kWh",
+                            "PV_MW", "Load_MW", "Price_CNY/kWh"] if c in df.columns]
+    resampled = (
+        df.set_index("Datetime")[num_cols]
+        .resample("15min")
+        .mean()
+        .dropna()
+        .reset_index()
+    )
+    return resampled
+
+
 def infer_step_minutes(df: pd.DataFrame) -> int:
     dt = pd.to_datetime(df["Datetime"], errors="coerce").dropna().sort_values()
     if dt.size < 2:
@@ -378,20 +427,23 @@ def _ensure_datetime(df: pd.DataFrame, base_date: str) -> pd.DataFrame:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train or load LSTM models and forecast 12h.")
+    parser = argparse.ArgumentParser(description="Train or load LSTM Direct Multi-Step and forecast 12h.")
     parser.add_argument("--csv", type=str, default=str(DEFAULT_CSV))
-    parser.add_argument("--lookback", type=int, default=1440, help="lookback window in rows; 1440 rows = 24h for 1min data")
-    parser.add_argument("--steps", type=int, default=None, help="forecast horizon in rows; if omitted, auto-set to 12h by data interval")
-    parser.add_argument("--epochs", type=int, default=80)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--lookback", type=int, default=192, help="lookback in 15-min steps; 192 = 48h")
+    parser.add_argument("--steps", type=int, default=48, help="forecast horizon in 15-min steps; 48 = 12h")
+    parser.add_argument("--forecast-steps", type=int, default=48, help="model output length")
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--max-train-samples", type=int, default=40000, help="cap training sequences for speed; keep most recent samples")
-    parser.add_argument("--early-stop-patience", type=int, default=10, help="stop when epoch loss does not improve for N epochs")
+    parser.add_argument("--max-train-samples", type=int, default=40000)
+    parser.add_argument("--early-stop-patience", type=int, default=20)
     parser.add_argument("--retrain", action="store_true")
-    parser.add_argument("--base-date", type=str, default="2026-01-01", help="used when CSV has only 'Hour'")
+    parser.add_argument("--base-date", type=str, default="2026-01-01")
     args = parser.parse_args()
 
     args.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.hidden_size = 128
+    args.num_layers = 2
 
     csv_path = Path(args.csv)
     if not csv_path.exists():
@@ -400,9 +452,12 @@ def main():
     df = pd.read_csv(csv_path, encoding="utf-8-sig")
     df = _ensure_datetime(df, args.base_date)
     df = df.sort_values("Datetime").reset_index(drop=True)
+
     step_minutes = infer_step_minutes(df)
-    auto_steps = max(1, int(round((12 * 60) / step_minutes)))
-    forecast_steps = int(args.steps) if args.steps is not None and int(args.steps) > 0 else auto_steps
+    if step_minutes < 15:
+        df = _resample_to_15min(df)
+
+    forecast_steps = args.forecast_steps
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     future_index = build_future_index(df, forecast_steps)

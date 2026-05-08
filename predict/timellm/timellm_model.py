@@ -12,6 +12,7 @@ LLM weights:   Time-LLM/llama-7b/  (or configurable via TIMELLM_LLM_PATH env)
 import json
 import math
 import os
+import pickle
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -195,13 +196,13 @@ class FlattenHead(nn.Module):
 @dataclass
 class TimeLLMConfig:
     task_name: str = "long_term_forecast"
-    seq_len: int = 512
-    pred_len: int = 96
+    seq_len: int = 192
+    pred_len: int = 48
     label_len: int = 48
     d_model: int = 32
     d_ff: int = 128
     n_heads: int = 8
-    enc_in: int = 7
+    enc_in: int = 3
     dropout: float = 0.1
     patch_len: int = 16
     stride: int = 8
@@ -213,7 +214,7 @@ class TimeLLMConfig:
     content: str = (
         "This dataset describes a Virtual Power Plant (VPP) operating on a distribution network. "
         "It contains photovoltaic generation, aggregated load demand, and real-time electricity price "
-        "sampled at 1-minute intervals over 30 days."
+        "sampled at 15-minute intervals over 30 days."
     )
 
     def save(self, path: str):
@@ -434,7 +435,7 @@ class VPPDataset(torch.utils.data.Dataset):
     def __init__(self, csv_path: str, flag: str = "train",
                  seq_len: int = 512, label_len: int = 48, pred_len: int = 96,
                  features: str = "M", target: str = "Load_kW",
-                 scale: bool = True, scaler=None):
+                 scale: bool = True, scaler=None, resample_freq: str = ""):
         assert flag in ("train", "val", "test")
         self.seq_len = seq_len
         self.label_len = label_len
@@ -446,6 +447,20 @@ class VPPDataset(torch.utils.data.Dataset):
         df_raw = pd.read_csv(csv_path, encoding="utf-8-sig")
         if "Datetime" in df_raw.columns:
             df_raw = df_raw.rename(columns={"Datetime": "date"})
+
+        # Resample to target frequency if specified
+        if resample_freq and "date" in df_raw.columns:
+            df_raw["date"] = pd.to_datetime(df_raw["date"])
+            time_cols_r = {"date", "Hour", "Period"}
+            num_cols_r = [c for c in df_raw.columns if c not in time_cols_r]
+            df_raw = (
+                df_raw.set_index("date")[num_cols_r]
+                .resample(resample_freq)
+                .mean()
+                .dropna()
+                .reset_index()
+            )
+
         time_cols = {"date", "Hour", "Period"}
         feature_cols = [c for c in df_raw.columns if c not in time_cols]
 
@@ -486,7 +501,7 @@ class VPPDataset(torch.utils.data.Dataset):
         if "date" in df_raw.columns:
             dt = pd.to_datetime(df_raw["date"])
         else:
-            dt = pd.date_range("2026-01-01", periods=n, freq="1min")
+            dt = pd.date_range("2026-01-01", periods=n, freq="15min")
         ts = dt[b1:b2]
         data_stamp = np.zeros((b2 - b1, 4), dtype=np.float32)
         data_stamp[:, 0] = ts.dt.month.values / 12.0 - 0.5
@@ -524,33 +539,36 @@ class VPPDataset(torch.utils.data.Dataset):
 def train_timellm(
     csv_path: str,
     cfg: Optional[TimeLLMConfig] = None,
-    train_epochs: int = 50,
+    train_epochs: int = 100,
     batch_size: int = 24,
     learning_rate: float = 0.01,
-    patience: int = 5,
+    patience: int = 10,
     pct_start: float = 0.2,
     lradj: str = "type1",
     device: Optional[torch.device] = None,
+    resample_freq: str = "15min",
 ):
     """Train TimeLLM on VPP data. Freezes LLM backbone, trains adapter layers.
 
     Aligned with Time-LLM/run_main.py + scripts/train_single_gpu.sh:
       - lradj='type1' → OneCycleLR (stepped per batch, pct_start=0.2)
       - lradj='COS'   → CosineAnnealingLR (stepped per epoch)
+    Default: resample to 15min, seq_len=192 (2 days), pred_len=48 (12h).
     """
     from torch.utils.data import DataLoader
     from torch.optim.lr_scheduler import CosineAnnealingLR, OneCycleLR
 
     if cfg is None:
-        cfg = TimeLLMConfig(enc_in=3, seq_len=512, pred_len=96, label_len=48,
+        cfg = TimeLLMConfig(enc_in=3, seq_len=192, pred_len=48, label_len=48,
                             d_model=32, d_ff=128)
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    print(f"[TimeLLM] Loading datasets from {csv_path}...")
-    train_set = VPPDataset(csv_path, "train", cfg.seq_len, cfg.label_len, cfg.pred_len)
+    print(f"[TimeLLM] Loading datasets from {csv_path} (resample={resample_freq})...")
+    train_set = VPPDataset(csv_path, "train", cfg.seq_len, cfg.label_len, cfg.pred_len,
+                           resample_freq=resample_freq)
     val_set = VPPDataset(csv_path, "val", cfg.seq_len, cfg.label_len, cfg.pred_len,
-                         scaler=train_set.scaler)
+                         scaler=train_set.scaler, resample_freq=resample_freq)
     cfg.enc_in = train_set.enc_in
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True,
@@ -655,6 +673,8 @@ def train_timellm(
             stale = 0
             torch.save(model.state_dict(), str(CHECKPOINT_DIR / "checkpoint.pth"))
             cfg.save(str(CHECKPOINT_DIR / "config.json"))
+            with open(str(CHECKPOINT_DIR / "scaler.pkl"), "wb") as f_scaler:
+                pickle.dump(train_set.scaler, f_scaler)
             print(f"  -> Best model saved (val_loss={val_loss:.7f})")
         else:
             stale += 1
@@ -685,8 +705,12 @@ def load_model(
 
     model = TimeLLMModel(cfg).float().to(device)
     state_dict = torch.load(checkpoint_path, map_location=device)
-    print("Load TimeLLM Model Successfully!")
-    model.load_state_dict(state_dict, strict=False)
+    try:
+        model.load_state_dict(state_dict, strict=False)
+        print("Load TimeLLM Model Successfully!")
+    except RuntimeError as e:
+        print(f"[WARN] Checkpoint shape mismatch (needs retraining): {e}")
+        print("[WARN] Using randomly initialized model — predictions will be unreliable.")
     model.eval()
     return model
 
@@ -696,8 +720,8 @@ def forecast_recent_window(
     csv_path: str,
     targets: List[str],
     window_rows: int = 0,
-    steps: int = 96,
-    lookback: int = 512,
+    steps: int = 48,
+    lookback: int = 192,
     retrain: bool = False,
     base_date: str = "2026-01-01",
     cfg: Optional[TimeLLMConfig] = None,
@@ -705,6 +729,7 @@ def forecast_recent_window(
     """
     Load CSV, run Time-LLM inference, and return per-target forecast arrays.
     Matches the signature of predict.lstm.lstm_model.forecast_recent_window.
+    Input CSV is automatically resampled to 15-min to match training resolution.
     """
 
     p = Path(csv_path)
@@ -724,14 +749,39 @@ def forecast_recent_window(
     df = _ensure_datetime(df, base_date)
     df = df.sort_values("Datetime").reset_index(drop=True)
 
+    # Resample to 15-min if needed (match training resolution)
+    dt_col = df["Datetime"].dropna()
+    if dt_col.size >= 2:
+        median_s = float(dt_col.diff().dropna().dt.total_seconds().median())
+        if median_s < 15 * 60:
+            time_cols = {"Datetime", "Hour", "Period"}
+            num_cols = [c for c in df.columns if c not in time_cols]
+            df = (
+                df.set_index("Datetime")[num_cols]
+                .resample("15min")
+                .mean()
+                .dropna()
+                .reset_index()
+            )
+
     if window_rows > 0 and len(df) > window_rows:
         df = df.iloc[-window_rows:].reset_index(drop=True)
 
     data_values = _prepare_features(df, cfg.enc_in)
     timestamps = df["Datetime"].values
 
-    scaler = StandardScaler()
-    scaler.fit(data_values)
+    scaler_path = CHECKPOINT_DIR / "scaler.pkl"
+    if scaler_path.exists():
+        with open(str(scaler_path), "rb") as f_scaler:
+            scaler = pickle.load(f_scaler)
+    else:
+        scaler = StandardScaler()
+        full_df = pd.read_csv(p, encoding="utf-8-sig")
+        full_df = _ensure_datetime(full_df, base_date)
+        full_df = full_df.sort_values("Datetime").reset_index(drop=True)
+        full_data = _prepare_features(full_df, cfg.enc_in)
+        num_train = int(len(full_data) * 0.7)
+        scaler.fit(full_data[:num_train])
     data_scaled = scaler.transform(data_values)
 
     total_len = len(data_scaled)
@@ -834,7 +884,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Time-LLM Forecaster")
     parser.add_argument("--csv", type=str, default=str(DEFAULT_CSV))
-    parser.add_argument("--steps", type=int, default=96)
+    parser.add_argument("--steps", type=int, default=48)
     parser.add_argument("--seq-len", type=int, default=512)
     parser.add_argument("--checkpoint", type=str, default=str(CHECKPOINT_DIR / "checkpoint.pth"))
     parser.add_argument("--llm-path", type=str, default="")

@@ -23,12 +23,13 @@ if _PROJECT_ROOT not in sys.path:
 
 
 def train_lstm(args):
-    """Retrain LSTM forecaster on VPP data."""
+    """Retrain LSTM Direct Multi-Step forecaster on VPP data."""
     import torch
     import pandas as pd
     from predict.lstm.lstm_model import (
-        LSTMForecaster, train_model, MODEL_DIR,
+        LSTMDirect, train_model, MODEL_DIR,
         _ensure_datetime, _resolve_target_column, _to_float_series,
+        _resample_to_15min, infer_step_minutes,
     )
     from sklearn.preprocessing import MinMaxScaler
     import joblib
@@ -42,11 +43,15 @@ def train_lstm(args):
     df = _ensure_datetime(df, "2026-01-01")
     df = df.sort_values("Datetime").reset_index(drop=True)
 
+    step_min = infer_step_minutes(df)
+    if step_min < 15:
+        df = _resample_to_15min(df)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[LSTM] Device: {device}")
-    print(f"[LSTM] Data: {len(df)} rows from {csv_path.name}")
-    print(f"[LSTM] Config: lookback={args.lookback}, hidden={args.hidden_size}, "
-          f"layers={args.num_layers}, epochs={args.epochs}, lr={args.lr}")
+    print(f"[LSTM] Data: {len(df)} rows (15-min) from {csv_path.name}")
+    print(f"[LSTM] Config: lookback={args.lookback}, forecast_steps={args.forecast_steps}, "
+          f"hidden={args.hidden_size}, layers={args.num_layers}, epochs={args.epochs}, lr={args.lr}")
 
     targets = ["Load", "PV", "Price"]
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -59,11 +64,11 @@ def train_lstm(args):
 
         series = _to_float_series(df[col])
         series = series[np.isfinite(series)]
-        if series.size < args.lookback + 10:
+        if series.size < args.lookback + args.forecast_steps + 10:
             print(f"  [SKIP] Not enough data for {target_name}: {series.size} rows")
             continue
 
-        print(f"\n  Training LSTM for target={target_name} "
+        print(f"\n  Training Direct Multi-Step LSTM for target={target_name} "
               f"(series length={series.size})...")
         t0 = time.time()
 
@@ -73,6 +78,7 @@ def train_lstm(args):
         model = train_model(
             scaled,
             lookback=args.lookback,
+            forecast_steps=args.forecast_steps,
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=args.lr,
@@ -94,6 +100,7 @@ def train_lstm(args):
         joblib.dump(scaler, scaler_path)
         config_path.write_text(json.dumps({
             "lookback": args.lookback,
+            "forecast_steps": args.forecast_steps,
             "hidden_size": args.hidden_size,
             "num_layers": args.num_layers,
             "epochs": args.epochs,
@@ -159,15 +166,18 @@ def main():
                         help="Early stopping patience (default: 8 for LSTM, 5 for TimeLLM)")
 
     # LSTM-specific
-    parser.add_argument("--lookback", type=int, default=720,
-                        help="LSTM lookback window in rows (720 = 12h for 1min data)")
+    parser.add_argument("--lookback", type=int, default=192,
+                        help="LSTM lookback window in 15-min steps (192 = 48h)")
     parser.add_argument("--hidden-size", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=2)
     parser.add_argument("--max-train-samples", type=int, default=40000)
+    parser.add_argument("--forecast-steps", type=int, default=48,
+                        help="LSTM multi-step output length (48 = 12h at 15min)")
 
     # TimeLLM-specific
-    parser.add_argument("--seq-len", type=int, default=512)
-    parser.add_argument("--pred-len", type=int, default=96)
+    parser.add_argument("--seq-len", type=int, default=192,
+                        help="TimeLLM input length in 15-min steps (192 = 48h)")
+    parser.add_argument("--pred-len", type=int, default=48)
     parser.add_argument("--label-len", type=int, default=48)
     parser.add_argument("--d-model", type=int, default=32)
     parser.add_argument("--d-ff", type=int, default=128)
@@ -183,11 +193,12 @@ def main():
     if args.model in ("lstm", "all"):
         lstm_args = argparse.Namespace(
             csv=args.csv,
-            epochs=args.epochs or 50,
+            epochs=args.epochs or 200,
             lr=args.lr or 5e-4,
             batch_size=args.batch_size or 128,
-            patience=args.patience or 8,
+            patience=args.patience or 20,
             lookback=args.lookback,
+            forecast_steps=args.forecast_steps,
             hidden_size=args.hidden_size,
             num_layers=args.num_layers,
             max_train_samples=args.max_train_samples,
@@ -197,10 +208,10 @@ def main():
     if args.model in ("timellm", "all"):
         timellm_args = argparse.Namespace(
             csv=args.csv,
-            epochs=args.epochs or 50,
+            epochs=args.epochs or 100,
             lr=args.lr or 0.01,
-            batch_size=args.batch_size or 32,
-            patience=args.patience or 5,
+            batch_size=args.batch_size or 24,
+            patience=args.patience or 10,
             seq_len=args.seq_len,
             pred_len=args.pred_len,
             label_len=args.label_len,

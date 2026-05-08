@@ -1,7 +1,7 @@
 {
   "task_name": "long_term_forecast",
-  "seq_len": 512,
-  "pred_len": 96,
+  "seq_len": 192,
+  "pred_len": 48,
   "label_len": 48,
   "d_model": 32,
   "d_ff": 128,
@@ -15,5 +15,5 @@
   "llm_layers": 6,
   "llm_path": "",
   "prompt_domain": 0,
-  "content": "This dataset describes a Virtual Power Plant (VPP) operating on a distribution network. It contains photovoltaic generation, aggregated load demand, and real-time electricity price sampled at 1-minute intervals over 30 days."
+  "content": "This dataset describes a Virtual Power Plant (VPP) operating on a distribution network. It contains photovoltaic generation, aggregated load demand, and real-time electricity price sampled at 15-minute intervals over 30 days."
 }

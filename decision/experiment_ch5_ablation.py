@@ -405,9 +405,7 @@ def visualize_ablation(all_results: Dict, summary: Dict, method_labels: Dict):
         "axes.titleweight": "bold",
         "axes.labelsize": 9,
         "legend.fontsize": 8,
-        "axes.grid": True,
-        "grid.alpha": 0.2,
-        "grid.linewidth": 0.3,
+        "axes.grid": False,
         "axes.spines.top": False,
         "axes.spines.right": False,
     })
@@ -415,7 +413,7 @@ def visualize_ablation(all_results: Dict, summary: Dict, method_labels: Dict):
     methods = ["static_dp", "rule_engine", "full_agent"]
     scenario_ids = [s for s in all_results if s != "summary"]
     scenario_names = [all_results[s]["scenario"] for s in scenario_ids]
-    colors = {"static_dp": "#888888", "rule_engine": "#FF7F0E", "full_agent": "#2CA02C"}
+    colors = {"static_dp": "#FFE6CC", "rule_engine": "#DAE8FC", "full_agent": "#D5E8D4"}
 
     fig, axes = plt.subplots(1, 3, figsize=(14, 4))
 
@@ -425,7 +423,8 @@ def visualize_ablation(all_results: Dict, summary: Dict, method_labels: Dict):
     width = 0.25
     for i, m in enumerate(methods):
         costs = [all_results[s][m]["net_cost_yuan"] for s in scenario_ids]
-        ax.bar(x + i * width, costs, width, label=method_labels[m], color=colors[m])
+        ax.bar(x + i * width, costs, width, label=method_labels[m],
+               color=colors[m], edgecolor="#666666", linewidth=0.8)
     ax.set_xticks(x + width)
     ax.set_xticklabels(scenario_names, fontsize=7.5, rotation=12)
     ax.set_ylabel("Net Cost (CNY)")
@@ -436,7 +435,8 @@ def visualize_ablation(all_results: Dict, summary: Dict, method_labels: Dict):
     ax = axes[1]
     for i, m in enumerate(methods):
         peaks = [all_results[s][m]["peak_import_kw"] for s in scenario_ids]
-        ax.bar(x + i * width, peaks, width, label=method_labels[m], color=colors[m])
+        ax.bar(x + i * width, peaks, width, label=method_labels[m],
+               color=colors[m], edgecolor="#666666", linewidth=0.8)
     ax.set_xticks(x + width)
     ax.set_xticklabels(scenario_names, fontsize=7.5, rotation=12)
     ax.set_ylabel("Peak Import (kW)")
@@ -449,8 +449,10 @@ def visualize_ablation(all_results: Dict, summary: Dict, method_labels: Dict):
     bars = ax.bar(
         [method_labels[m] for m in methods],
         correct_counts,
+        width=0.4,
         color=[colors[m] for m in methods],
-        edgecolor="white",
+        edgecolor="#666666",
+        linewidth=0.8,
     )
     ax.set_ylim(0, 4.5)
     ax.set_ylabel("Correct Decisions (out of 4)")
