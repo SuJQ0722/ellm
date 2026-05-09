@@ -17,7 +17,7 @@
 
 \subsection{拓扑数据结构}
 
-在保持原始拓扑连接关系的基础上，本项目为每个节点赋予功能属性，并以 JSON 格式存储于 \texttt{33bus\_topology\_dataset.json} 中。系统拓扑采用节点-支路（Node-Edge）图结构描述。
+在保持原始拓扑连接关系的基础上，本项目为每个节点赋予功能属性，并以结构化格式统一存储。系统拓扑采用节点-支路（Node-Edge）图结构描述。
 
 \textbf{节点数据模型}
 
@@ -31,17 +31,17 @@
 \toprule
 \textbf{属性字段} & \textbf{数据类型} & \textbf{含义} \\
 \midrule
-\texttt{id} & Integer & 节点编号（1--33） \\
-\texttt{name} & String & 节点名称 \\
-\texttt{electricType} & String & 电气类型（平衡节点/PQ 节点/PV 节点） \\
-\texttt{nodeType} & String & 功能类型（负荷/发电/储能） \\
-\texttt{peakLoadKw} & Float & 峰值有功负荷（kW） \\
-\texttt{peakReactiveLoadKvar} & Float & 峰值无功负荷（kvar） \\
-\texttt{peakGenerationKw} & Float & 峰值有功发电（kW） \\
-\texttt{storageCapacityKWh} & Float & 储能容量（kWh） \\
-\texttt{storageRatedPowerKw} & Float & 储能额定功率（kW） \\
-\texttt{x}, \texttt{y} & Float & 布局坐标（归一化） \\
-\texttt{series} & Object & 24 小时 96 点运行数据 \\
+节点编号 & Integer & 节点编号（1--33） \\
+节点名称 & String & 节点名称 \\
+电气类型 & String & 平衡节点/PQ 节点/PV 节点 \\
+功能类型 & String & 负荷/发电/储能 \\
+峰值有功负荷 & Float & 峰值有功负荷（kW） \\
+峰值无功负荷 & Float & 峰值无功负荷（kvar） \\
+峰值有功发电 & Float & 峰值有功发电（kW） \\
+储能容量 & Float & 储能容量（kWh） \\
+储能额定功率 & Float & 储能额定功率（kW） \\
+布局坐标 & Float & 归一化坐标 $(x, y)$ \\
+时序运行数据 & Object & 24 小时 96 点运行数据 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -58,14 +58,14 @@
 \toprule
 \textbf{属性字段} & \textbf{数据类型} & \textbf{含义} \\
 \midrule
-\texttt{id} & Integer & 支路编号（1--35） \\
-\texttt{source} & Integer & 起点节点编号 \\
-\texttt{target} & Integer & 终点节点编号 \\
-\texttt{resistance} & Float & 电阻 $R$（$\Omega$） \\
-\texttt{reactance} & Float & 电抗 $X$（$\Omega$） \\
-\texttt{currentLimitA} & Float & 电流上限（A） \\
-\texttt{isSwitch} & Boolean & 是否为联络开关 \\
-\texttt{status} & Integer & 开关状态（1=闭合，0=断开） \\
+支路编号 & Integer & 支路编号（1--35） \\
+起点节点 & Integer & 起点节点编号 \\
+终点节点 & Integer & 终点节点编号 \\
+电阻 & Float & 支路电阻 $R$（$\Omega$） \\
+电抗 & Float & 支路电抗 $X$（$\Omega$） \\
+电流上限 & Float & 线路载流量（A） \\
+联络开关标志 & Boolean & 是否为联络开关 \\
+开关状态 & Integer & 1=闭合，0=断开 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -245,12 +245,12 @@ $s$ 为仿真步序号，$i$ 为窗口内索引，$salt$ 区分物理量。
 \toprule
 \textbf{字段} & \textbf{含义} & \textbf{示例值} \\
 \midrule
-\texttt{Datetime} & 时间戳 & 2026-04-21 08:15:00 \\
-\texttt{Hour} & 累计小时 & 8.25 \\
-\texttt{Period} & 时段序号 & 1--43200 \\
-\texttt{PV\_kW} & 光伏/本地发电 (kW) & 356.72 \\
-\texttt{Load\_kW} & 系统总负荷 (kW) & 1834.50 \\
-\texttt{Price\_CNY\_kWh} & 实时电价 (元/kWh) & 0.685 \\
+时间戳 & 采样时刻 & 2026-04-21 08:15:00 \\
+累计小时 & 日内累计小时数 & 8.25 \\
+时段序号 & 滚动窗口内序号 & 1--43200 \\
+光伏出力 & 光伏/本地发电 (kW) & 356.72 \\
+系统负荷 & 系统总负荷 (kW) & 1834.50 \\
+实时电价 & 实时电价 (元/kWh) & 0.685 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -348,7 +348,7 @@ P_{\text{PCC}}(t) = \sum_{k} \left[ P_{\text{grid},k}(t) - P_{\text{exchange},k}
 
 \subsection{技术栈}
 
-仿真系统完全基于 Python 标准库实现，不依赖商业仿真软件或深度学习框架。核心模块使用 \texttt{csv}、\texttt{math}、\texttt{random}、\texttt{json} 进行数据生成与 I/O，优化决策使用 \texttt{math}、\texttt{collections} 实现动态规划算法。这一设计保证了系统的轻量化部署与完全可复现性。
+仿真系统完全基于 Python 实现，不依赖商业仿真软件或深度学习框架，仅使用标准库完成数据生成、I/O 和动态规划求解。这一设计保证了系统的轻量化部署与完全可复现性。
 
 \subsection{关键设计决策}
 
@@ -388,7 +388,7 @@ P_{\text{PCC}}(t) = \sum_{k} \left[ P_{\text{grid},k}(t) - P_{\text{exchange},k}
 信息一致性 & 决策时可能引用过时预测版本 & 决策模块直接读取最新 CSV，版本严格一致 \\
 极端事件响应 & VLM 已修正预测，但决策未感知 & 修正后预测直接流入决策，储能可提前备电 \\
 全局最优性 & 预测仅追求统计误差，与决策解耦 & 预测知晓决策所需（如峰谷区分），可针对关键时段提升精度 \\
-溯源与解释 & 决策依据不透明 & \texttt{correction\_reason} 与解释文本保留完整推理链 \\
+溯源与解释 & 决策依据不透明 & 修正理由与解释文本保留完整推理链 \\
 \bottomrule
 \end{tabular}
 \end{table}

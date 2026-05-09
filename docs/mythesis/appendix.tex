@@ -1,4 +1,142 @@
 % !TEX root = ../main.tex
 
 \appchapter{符号与标记}\label{chap:symbol}
-\addcontentsline{toc}{chapter}{附\quad 录}  
+\addcontentsline{toc}{chapter}{附\quad 录}
+
+\vspace{1em}
+
+\noindent 本文中出现的主要数学符号与标记汇总如下。
+
+\vspace{0.5em}
+
+\begin{longtable}{@{}p{3.5cm}p{9.5cm}@{}}
+\toprule
+\textbf{符号} & \textbf{含义} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{符号} & \textbf{含义} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+
+\multicolumn{2}{@{}l}{\textbf{时间序列预测}} \\
+\midrule
+$x_t$ & 时刻$t$的观测值 \\
+$\hat{x}_t$ & 时刻$t$的预测值 \\
+$T$ & 历史观测序列长度 \\
+$H$ & 预测视野长度（本文取48步，即12小时） \\
+$L$ & 回溯窗口长度（本文取192步，即48小时） \\
+$C$ & 目标变量数 \\
+$P_k$ & 第$k$个周期长度 \\
+$s$ & 滑动步长 \\
+$\Delta t$ & 时间步长（本文取15分钟） \\
+$\mathbf{X}_i$ & 第$i$个输入样本（$\in \mathbb{R}^{L \times C}$） \\
+$\mathbf{Y}_i$ & 第$i$个目标样本（$\in \mathbb{R}^{H \times C}$） \\
+$\mathcal{D}$ & 训练数据集 \\
+$N$ & 数据集样本总数 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{LSTM 模型}} \\
+\midrule
+$\mathbf{f}_t$ & 遗忘门输出 \\
+$\mathbf{i}_t$ & 输入门输出 \\
+$\mathbf{o}_t$ & 输出门输出 \\
+$\mathbf{c}_t$ & 细胞状态 \\
+$\tilde{\mathbf{c}}_t$ & 候选细胞状态 \\
+$\mathbf{h}_t$ & 隐藏状态 \\
+$\mathbf{W}_f, \mathbf{W}_i, \mathbf{W}_o, \mathbf{W}_c$ & 门控权重矩阵 \\
+$\mathbf{b}_f, \mathbf{b}_i, \mathbf{b}_o, \mathbf{b}_c$ & 门控偏置向量 \\
+$\sigma(\cdot)$ & Sigmoid激活函数 \\
+$d_h$ & 隐藏层维度（本文取128） \\
+$n_l$ & LSTM层数（本文取2） \\
+$\eta$ & 学习率 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{TimeLLM 模型}} \\
+\midrule
+$P$ & Patch长度（本文取16） \\
+$S$ & Patch步长（本文取8） \\
+$N_p$ & Patch数量 \\
+$d_{\text{model}}$ & 适配器隐藏维度（本文取32） \\
+$d_{\text{llm}}$ & 大语言模型隐藏维度（4096） \\
+$\mathbf{E}_{\text{patch}}$ & Patch嵌入矩阵 \\
+$\mathbf{W}_{\text{reprogram}}$ & 重编程投影矩阵 \\
+$\mathbf{Q}, \mathbf{K}, \mathbf{V}$ & 注意力查询、键、值矩阵 \\
+$\mathbf{P}_{\text{prompt}}$ & 文本原型前缀嵌入 \\
+$\alpha$ & 融合权重系数 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{语义增强预测框架}} \\
+\midrule
+$\hat{\mathbf{y}}^{\text{base}}$ & 数值预测层基础预测序列 \\
+$\hat{y}_{t,h}^{\text{adj}}$ & 语义修正后的预测值 \\
+$\alpha_{\text{load}}$ & 负荷修正乘数 \\
+$\alpha_{\text{PV}}$ & 光伏修正乘数 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{虚拟电厂仿真系统}} \\
+\midrule
+$P_{\text{pv}}(t)$ & 时刻$t$光伏有功出力 (kW) \\
+$P_{\text{load}}(t)$ & 时刻$t$系统总负荷 (kW) \\
+$P_{\text{grid}}(t)$ & 时刻$t$从主网购电功率 (kW) \\
+$P_{\text{batt}}(t)$ & 时刻$t$储能充放电功率 (kW, 正为充电) \\
+$P_{\text{net}}(t)$ & 净负荷 (kW) \\
+$P_{\text{re}}(t)$ & 可再生能源总出力 (kW) \\
+$\pi(t)$ & 时刻$t$实时电价 (元/kWh) \\
+$P_{\text{price}}(t)$ & 电价模型输出 \\
+$P_{\text{peak}}(t)$ & 分时电价附加项 \\
+$B_{\text{seasonal}}$ & 季节偏置因子 \\
+$B_{\text{weather}}$ & 天气偏置因子 \\
+$C_{\text{daytime}}$ & 日内形状因子 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{储能优化与动态规划}} \\
+\midrule
+$SOC(t)$ & 时刻$t$储能荷电状态 (kWh) \\
+$SOC_{\min}, SOC_{\max}$ & SOC运行上下限 \\
+$SOC_0, SOC_T$ & 初始与终端SOC约束 \\
+$P_{\max}$ & 储能最大充放电功率 (kW) \\
+$E_{\max}$ & 储能总容量 (kWh) \\
+$\Delta E$ & SOC离散步长 (kWh) \\
+$\Delta P$ & 功率离散步长 (kW) \\
+$N_s$ & SOC状态空间离散点数 \\
+$N_p$ & 功率离散点数 \\
+$P_{\text{import}}(t)$ & 从电网购入功率 (kW) \\
+$P_{\text{export}}(t)$ & 向电网售出功率 (kW) \\
+$P_{\text{exchange},A \to B}(t)$ & 微网$A$向$B$的能量交换功率 (kW) \\
+$P_{\text{surplus}}(t)$ & 微网剩余功率 (kW) \\
+$P_{\text{deficit}}(t)$ & 微网缺额功率 (kW) \\
+$P_{\text{tie,max}}$ & 联络线容量上限 (kW) \\
+$P_{\text{PCC}}(t)$ & 公共连接点功率 (kW) \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{评价指标}} \\
+\midrule
+MAE & 平均绝对误差 \\
+MSE & 均方误差 \\
+RMSE & 均方根误差 \\
+MAPE & 平均绝对百分比误差 (\%) \\
+$R^2$ & 决定系数 \\
+\\
+
+\multicolumn{2}{@{}l}{\textbf{缩写}} \\
+\midrule
+VPP & 虚拟电厂 (Virtual Power Plant) \\
+DER & 分布式能源资源 (Distributed Energy Resources) \\
+LSTM & 长短期记忆网络 (Long Short-Term Memory) \\
+LLM & 大语言模型 (Large Language Model) \\
+VLM & 视觉语言模型 (Vision-Language Model) \\
+RAG & 检索增强生成 (Retrieval-Augmented Generation) \\
+DP & 动态规划 (Dynamic Programming) \\
+SOC & 荷电状态 (State of Charge) \\
+PCC & 公共连接点 (Point of Common Coupling) \\
+CHP & 热电联产 (Combined Heat and Power) \\
+EV & 电动汽车 (Electric Vehicle) \\
+CoT & 链式思维 (Chain-of-Thought) \\
+PV & 光伏 (Photovoltaic) \\
+CI & 通道独立 (Channel Independence) \\
+EMS & 能量管理系统 (Energy Management System) \\
+
+\end{longtable}
